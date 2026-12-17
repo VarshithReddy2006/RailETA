@@ -2,7 +2,7 @@ import {
   haversineKm,
   loadIndiaRailData,
   resolveJourneyStations,
-  type IndiaStation,
+  type ResolvedStop,
 } from '../data/indiaRailData';
 import type {
   AlertSubscriptionRequest,
@@ -25,6 +25,14 @@ function addMinutesIso(baseIso: string, minutes: number): string {
   return new Date(ms).toISOString();
 }
 
+function stopToIso(journeyDate: string, day: number, hhmm: string, fallbackIso: string): string {
+  if (!hhmm || !/^\d{2}:\d{2}$/.test(hhmm)) return fallbackIso;
+  const baseMs = new Date(`${journeyDate}T${hhmm}:00+05:30`).getTime();
+  if (Number.isNaN(baseMs)) return fallbackIso;
+  const dayOffsetMs = Math.max(0, day - 1) * 86_400_000;
+  return new Date(baseMs + dayOffsetMs).toISOString();
+}
+
 async function buildDynamicMockResponse(
   journeyId: string,
   req: JourneyPlanRequest,
@@ -38,78 +46,106 @@ async function buildDynamicMockResponse(
   const trainId = req.train_id.trim().toUpperCase();
 
   const resolved = resolveJourneyStations(dataset, trainId, origin, destination);
-  const rawStations: IndiaStation[] =
-    resolved.stations.length >= 2
-      ? resolved.stations
+  const stops: ResolvedStop[] =
+    resolved.stops.length >= 2
+      ? resolved.stops
       : [
-          { c: origin, n: origin, la: 17.3924, ln: 78.4673, s: '' },
-          { c: destination, n: destination, la: 17.7219, ln: 83.2896, s: '' },
+          {
+            station: dataset.byCode.get(origin) ?? {
+              c: origin,
+              n: origin,
+              la: 17.3924,
+              ln: 78.4673,
+              s: '',
+            },
+            arr: '',
+            dep: '07:00',
+            day: 1,
+          },
+          {
+            station: dataset.byCode.get(destination) ?? {
+              c: destination,
+              n: destination,
+              la: 17.7219,
+              ln: 83.2896,
+              s: '',
+            },
+            arr: '18:00',
+            dep: '',
+            day: 1,
+          },
         ];
 
-  const startDepTime =
-    resolved.matchedTrain && resolved.matchedTrain.dep && resolved.matchedTrain.dep.length === 5
-      ? resolved.matchedTrain.dep
-      : '07:00';
-  const baseDeparture = `${req.journey_date}T${startDepTime}:00+05:30`;
+  const startDay = stops[0].day || 1;
+  const startTime = stops[0].dep || stops[0].arr || '07:00';
+  const baseStartIso = `${req.journey_date}T${startTime}:00+05:30`;
 
-  // Compute cumulative track distance along stations
   const cumKm: number[] = [0];
-  for (let i = 1; i < rawStations.length; i++) {
+  for (let i = 1; i < stops.length; i++) {
     const seg = haversineKm(
-      rawStations[i - 1].la,
-      rawStations[i - 1].ln,
-      rawStations[i].la,
-      rawStations[i].ln
+      stops[i - 1].station.la,
+      stops[i - 1].station.ln,
+      stops[i].station.la,
+      stops[i].station.ln
     );
     cumKm.push(cumKm[i - 1] + Math.max(2, seg));
   }
   const totalKm = Math.max(10, cumKm[cumKm.length - 1]);
-
-  // Estimate realistic total scheduled runtime
-  const totalRuntimeMin =
-    resolved.matchedTrain && resolved.matchedTrain.durM > 30
-      ? Math.round(
-          resolved.matchedTrain.durM *
-            Math.min(1, rawStations.length / Math.max(2, resolved.matchedTrain.stops.length))
-        )
-      : Math.max(45, Math.round((totalKm / 58) * 60));
 
   const isFog = presetId === 'winter_fog' || presetId === 'severe_fog';
   const isLightDelay = presetId === 'moderate_delay';
   const extraCorridorDelay =
     presetId === 'severe_fog' ? 24 : presetId === 'winter_fog' ? 10 : isLightDelay ? 4 : 0;
 
-  // Choose ~10 evenly spaced major stops for highlight pins
-  const majorIndices = new Set<number>([0, rawStations.length - 1]);
-  const majorTarget = Math.min(10, rawStations.length);
-  for (let k = 1; k < majorTarget - 1; k++) {
-    majorIndices.add(Math.round((k * (rawStations.length - 1)) / (majorTarget - 1)));
-  }
-
   let cumulativeExtra = 0;
   let disruptedCount = 0;
+  let prevStopMs = new Date(baseStartIso).getTime();
 
-  const sections: StationPropagation[] = rawStations.map((st, idx) => {
+  const sections: StationPropagation[] = stops.map((stop, idx) => {
+    const st = stop.station;
     const frac = cumKm[idx] / totalKm;
-    const offsetMinutes = Math.round(frac * totalRuntimeMin);
-    const scheduledIso = addMinutesIso(baseDeparture, offsetMinutes);
+    const relDay = Math.max(1, (stop.day || 1) - startDay + 1);
+    const estFallbackIso = addMinutesIso(baseStartIso, Math.round((cumKm[idx] / 55) * 60));
 
-    // Northern fog belt (lat >= 23.0) or central corridor band (frac 0.18..0.55)
-    const inFogZone = isFog && (st.la >= 23.0 ? frac >= 0.1 && frac <= 0.75 : frac >= 0.18 && frac <= 0.45);
-    if (inFogZone) {
-      disruptedCount++;
+    const timeStr = stop.arr || stop.dep;
+    let scheduledIso = timeStr ? stopToIso(req.journey_date, relDay, timeStr, estFallbackIso) : estFallbackIso;
+
+    // Ensure strictly non-decreasing schedule timestamps across midnight transitions
+    let schedMs = new Date(scheduledIso).getTime();
+    if (idx > 0 && schedMs < prevStopMs) {
+      while (schedMs < prevStopMs) {
+        schedMs += 86_400_000;
+      }
+      scheduledIso = new Date(schedMs).toISOString();
+    }
+    prevStopMs = schedMs;
+
+    let dwell = 0;
+    if (idx > 0 && idx < stops.length - 1) {
+      if (stop.arr && stop.dep) {
+        const arrIso = stopToIso(req.journey_date, relDay, stop.arr, scheduledIso);
+        const depIso = stopToIso(req.journey_date, relDay, stop.dep, scheduledIso);
+        const diff = Math.round((new Date(depIso).getTime() - new Date(arrIso).getTime()) / 60_000);
+        dwell = diff >= 0 && diff <= 120 ? diff : 2;
+      } else {
+        dwell = 2;
+      }
     }
 
-    const extraAtStop = inFogZone ? Math.round((extraCorridorDelay / Math.max(1, rawStations.length * 0.3))) : 0;
+    const inFogZone =
+      isFog &&
+      (st.la >= 23.0 ? frac >= 0.1 && frac <= 0.75 : frac >= 0.2 && frac <= 0.55);
+    if (inFogZone) disruptedCount++;
+
+    const extraAtStop = inFogZone
+      ? Math.max(1, Math.round(extraCorridorDelay / Math.max(1, stops.length * 0.35)))
+      : 0;
     cumulativeExtra = Math.min(extraCorridorDelay, cumulativeExtra + extraAtStop);
 
     const p50Delay = Math.max(0, initialDelay + cumulativeExtra);
     const spread = Math.round((isFog ? 18 : 8) + frac * (isFog ? 20 : 10));
     const p10Delay = Math.max(0, p50Delay - Math.round(spread * 0.55));
     const p90Delay = p50Delay + spread;
-
-    const isMajor = majorIndices.has(idx);
-    const dwell = idx === 0 || idx === rawStations.length - 1 ? 0 : isMajor ? 5 : 1;
 
     return {
       station_code: st.c,
@@ -123,7 +159,7 @@ async function buildDynamicMockResponse(
       is_disrupted: inFogZone,
       lat: st.la,
       lng: st.ln,
-      is_major_stop: isMajor,
+      is_major_stop: true,
     };
   });
 
@@ -135,8 +171,7 @@ async function buildDynamicMockResponse(
   const alternatives: AlternativeService[] = [];
 
   if (req.connection) {
-    // Align connection timestamp onto destination arrival day if user picked HH:mm on same journey date
-    let connDepMs = new Date(req.connection.departure_at).getTime();
+    const connDepMs = new Date(req.connection.departure_at).getTime();
     const p50Ms = new Date(last.predicted_p50).getTime();
     const p90Ms = new Date(last.predicted_p90).getTime();
     const minM = req.connection.minimum_transfer_minutes;
@@ -167,11 +202,15 @@ async function buildDynamicMockResponse(
     };
 
     if (riskBand === 'AT_RISK' || riskBand === 'HIGH_RISK') {
-      const altMatch = resolved.corridorTrains.find((m) => m.train.num !== resolved.matchedTrain?.num);
+      const altMatch = resolved.corridorTrains.find(
+        (m) => m.train.num !== resolved.matchedTrain?.num
+      );
       const altDep = addMinutesIso(last.predicted_p90, minM + 23);
       alternatives.push({
         train_id: altMatch ? altMatch.train.num : 'ALT-204',
-        train_name: altMatch ? `${altMatch.train.name} (Fixture)` : `${origin}–${destination} Later Express (Fixture)`,
+        train_name: altMatch
+          ? `${altMatch.train.name} (Fixture)`
+          : `${origin}–${destination} Later Express (Fixture)`,
         departure_at: altDep,
         buffer_after_p90_minutes: 23,
         source_name: 'DataMeet Timetable Fixture',
@@ -185,20 +224,21 @@ async function buildDynamicMockResponse(
     warnings.push('STALE_OBSERVATION');
   }
 
-  const displayTrainId = resolved.matchedTrain
-    ? `${resolved.matchedTrain.num} · ${resolved.matchedTrain.name}`
-    : trainId;
+  const actualOrigin = sections[0].station_code;
+  const actualDest = sections[sections.length - 1].station_code;
 
   const response: JourneyPlanResponse = {
     journey_id: journeyId,
-    train_id: displayTrainId,
-    origin_station: origin,
-    destination_station: destination,
+    train_id: resolved.routeLabel ?? trainId,
+    origin_station: actualOrigin,
+    destination_station: actualDest,
     journey_date: req.journey_date,
     status: 'PREDICTED',
     source: {
       type: 'SIMULATED',
-      name: resolved.matchedTrain ? 'RailETA India Corridor (DataMeet)' : 'RailETA India Spatial Simulator',
+      name: resolved.matchedTrain
+        ? 'RailETA India Timetable (DataMeet)'
+        : 'RailETA India Transfer Route',
       observed_at: observedIso,
       retrieved_at: nowIso,
       freshness: simulateStale ? 'STALE' : 'FRESH',
@@ -217,7 +257,7 @@ async function buildDynamicMockResponse(
       {
         factor: 'Observed / Initial Delay',
         impact_label: `+${initialDelay} min`,
-        description: `Anchored to +${initialDelay} min delay across ${sections.length} mapped stations (${Math.round(totalKm)} km).`,
+        description: `Anchored to +${initialDelay} min delay across ${sections.length} scheduled halts (${Math.round(totalKm)} km).`,
       },
       {
         factor: isFog ? 'Weather / Fog Corridor Factor' : 'Normal Section Runtime',
@@ -227,13 +267,13 @@ async function buildDynamicMockResponse(
           : 'No active weather disruption applied along the route.',
       },
       {
-        factor: 'Intermediate Station Halts',
-        impact_label: `${sections.length} stops mapped`,
-        description: 'Cumulative halts and section runtimes determine downstream recovery.',
+        factor: 'Scheduled Station Halts',
+        impact_label: `${sections.length} real stops`,
+        description: 'Built from actual Indian Railways scheduled arrival/departure halts.',
       },
     ],
     method: 'BASELINE',
-    model_version: 'baseline-india-v1.1',
+    model_version: 'baseline-india-v1.2',
     warnings,
   };
 
@@ -244,7 +284,7 @@ async function buildDynamicMockResponse(
 
 export const mockApi = {
   async health(): Promise<HealthResponse> {
-    return { status: 'ok', version: '0.2.0-india-mock', environment: 'local-mock' };
+    return { status: 'ok', version: '0.3.0-india-schedules', environment: 'local-mock' };
   },
 
   async planJourney(req: JourneyPlanRequest): Promise<JourneyPlanResponse> {
@@ -267,7 +307,7 @@ export const mockApi = {
         destination_station: 'VSKP',
         journey_date: '2026-12-18',
         connection: {
-          departure_at: '2026-12-18T18:45:00+05:30',
+          departure_at: '2026-12-19T06:25:00+05:30',
           minimum_transfer_minutes: 25,
           transfer_source: 'USER_CONFIGURED',
         },

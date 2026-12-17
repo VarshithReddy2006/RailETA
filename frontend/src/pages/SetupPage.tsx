@@ -16,9 +16,10 @@ interface SetupPageProps {
 }
 
 const POPULAR_ROUTES = [
+  { label: 'HYB → TPTY (Tirupati)', from: 'HYB', to: 'TPTY', train: '12734' },
+  { label: 'HYB → VSG (Goa)', from: 'HYB', to: 'VSG', train: '17603-Slip2' },
   { label: 'HYB → VSKP', from: 'HYB', to: 'VSKP', train: '12728' },
   { label: 'NDLS → HWH', from: 'NDLS', to: 'HWH', train: '12302' },
-  { label: 'CSMT → SBC', from: 'CSMT', to: 'SBC', train: '11301' },
   { label: 'MAS → HYB', from: 'MAS', to: 'HYB', train: '12759' },
 ];
 
@@ -30,7 +31,7 @@ export function SetupPage({ activeScenario, onSubmit, isLoading, errorMessage }:
   const [destination, setDestination] = useState('VSKP');
 
   const [hasConnection, setHasConnection] = useState(true);
-  const [connectionTime, setConnectionTime] = useState('18:45');
+  const [connectionTime, setConnectionTime] = useState('06:30');
   const [minTransferMinutes, setMinTransferMinutes] = useState('25');
 
   const [validationError, setValidationError] = useState<string | null>(null);
@@ -39,7 +40,7 @@ export function SetupPage({ activeScenario, onSubmit, isLoading, errorMessage }:
     void loadIndiaRailData()
       .then((d) => setDataset(d))
       .catch(() => {
-        // Fallback smoothly if static dataset fails to fetch
+        // Ignore if dataset unavailable
       });
   }, []);
 
@@ -47,6 +48,18 @@ export function SetupPage({ activeScenario, onSubmit, isLoading, errorMessage }:
     if (!dataset || !origin || !destination) return [];
     return findTrainsForCorridor(dataset, origin, destination, 6);
   }, [dataset, origin, destination]);
+
+  // Auto-select top real train when origin/destination changes
+  useEffect(() => {
+    if (corridorTrains.length > 0) {
+      const stillValid = corridorTrains.some(
+        (m) => m.train.num.toUpperCase() === trainId.trim().toUpperCase()
+      );
+      if (!stillValid) {
+        setTrainId(corridorTrains[0].train.num);
+      }
+    }
+  }, [corridorTrains, trainId]);
 
   const handleSelectRoute = (r: (typeof POPULAR_ROUTES)[number]) => {
     setOrigin(r.from);
@@ -59,7 +72,7 @@ export function SetupPage({ activeScenario, onSubmit, isLoading, errorMessage }:
     e.preventDefault();
     setValidationError(null);
 
-    const cleanTrain = trainId.trim().toUpperCase();
+    const cleanTrain = trainId.trim();
     const cleanOrigin = origin.trim().toUpperCase();
     const cleanDest = destination.trim().toUpperCase();
 
@@ -91,8 +104,24 @@ export function SetupPage({ activeScenario, onSubmit, isLoading, errorMessage }:
         setValidationError('Minutes needed to switch should be between 1 and 240.');
         return;
       }
+
+      // If connecting departure is earlier than origin departure (overnight arrival next day), adjust date +1
+      const matched = corridorTrains.find(
+        (m) => m.train.num.toUpperCase() === cleanTrain.toUpperCase()
+      );
+      const firstStop = matched ? matched.train.stops[matched.fromStopIdx] : null;
+      const lastStop = matched ? matched.train.stops[matched.toStopIdx] : null;
+      const arrDayOffset =
+        firstStop && lastStop ? Math.max(0, lastStop[3] - firstStop[3]) : 0;
+
+      const depDateObj = new Date(`${journeyDate}T00:00:00+05:30`);
+      depDateObj.setDate(depDateObj.getDate() + arrDayOffset);
+      const yyyy = depDateObj.getFullYear();
+      const mm = String(depDateObj.getMonth() + 1).padStart(2, '0');
+      const dd = String(depDateObj.getDate()).padStart(2, '0');
+
       connectionPayload = {
-        departure_at: `${journeyDate}T${connectionTime}:00+05:30`,
+        departure_at: `${yyyy}-${mm}-${dd}T${connectionTime}:00+05:30`,
         minimum_transfer_minutes: Math.round(parsedMin),
         transfer_source: 'USER_CONFIGURED',
       };
@@ -116,11 +145,11 @@ export function SetupPage({ activeScenario, onSubmit, isLoading, errorMessage }:
           <br className="hidden sm:inline" /> Will you make your connection?
         </h1>
         <p className="text-sm sm:text-base text-slate-600">
-          Search any of{' '}
+          Search across{' '}
           <strong className="text-slate-800">
-            {dataset ? dataset.stations.length.toLocaleString() : '8,600+'} Indian Railway stations
+            {dataset ? dataset.stations.length.toLocaleString() : '7,300+'} Indian Railway stations
           </strong>{' '}
-          and see every stop along your journey on a live map.
+          and see real scheduled stops on a live route map.
         </p>
       </div>
 
@@ -160,18 +189,18 @@ export function SetupPage({ activeScenario, onSubmit, isLoading, errorMessage }:
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
           <StationPicker
             id="origin"
-            label="From Station (Code or City)"
+            label="From Station (Code, City, or State)"
             value={origin}
-            placeholder="Search e.g. HYB, Delhi, Mumbai..."
+            placeholder="Search e.g. Hyderabad, Tirupati, Goa..."
             dataset={dataset}
             onChange={(code) => setOrigin(code)}
           />
 
           <StationPicker
             id="destination"
-            label="To Station (Code or City)"
+            label="To Station (Code, City, or State)"
             value={destination}
-            placeholder="Search e.g. VSKP, Howrah, Chennai..."
+            placeholder="Search e.g. Goa, Tirupati, Chennai..."
             dataset={dataset}
             onChange={(code) => setDestination(code)}
           />
@@ -210,27 +239,31 @@ export function SetupPage({ activeScenario, onSubmit, isLoading, errorMessage }:
           </div>
         </div>
 
-        {/* Matching Real Trains on Selected Route */}
+        {/* Matching Real Trains on Selected Route (including sister city terminals) */}
         {corridorTrains.length > 0 && (
           <div className="space-y-1.5">
             <div className="text-xs font-medium text-slate-500">
-              Trains found on {origin} → {destination}:
+              Real trains serving {origin} → {destination} (including city terminals):
             </div>
             <div className="flex flex-wrap gap-1.5">
-              {corridorTrains.map(({ train }) => (
-                <button
-                  key={train.num}
-                  type="button"
-                  onClick={() => setTrainId(train.num)}
-                  className={`px-2.5 py-1 rounded-lg text-[11px] font-medium border transition-colors cursor-pointer ${
-                    trainId.trim().toUpperCase() === train.num.toUpperCase()
-                      ? 'bg-slate-900 text-white border-slate-900'
-                      : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
-                  }`}
-                >
-                  {train.num} · {train.name}
-                </button>
-              ))}
+              {corridorTrains.map(({ train, fromStopIdx, toStopIdx }) => {
+                const startCode = dataset?.stations[train.stops[fromStopIdx][0]]?.c ?? origin;
+                const endCode = dataset?.stations[train.stops[toStopIdx][0]]?.c ?? destination;
+                return (
+                  <button
+                    key={train.num}
+                    type="button"
+                    onClick={() => setTrainId(train.num)}
+                    className={`px-2.5 py-1 rounded-lg text-[11px] font-medium border transition-colors cursor-pointer ${
+                      trainId.trim().toUpperCase() === train.num.toUpperCase()
+                        ? 'bg-slate-900 text-white border-slate-900'
+                        : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
+                    }`}
+                  >
+                    {train.num} · {train.name} ({startCode}→{endCode})
+                  </button>
+                );
+              })}
             </div>
           </div>
         )}
@@ -256,7 +289,7 @@ export function SetupPage({ activeScenario, onSubmit, isLoading, errorMessage }:
                   htmlFor="connTime"
                   className="block text-xs font-medium text-slate-700 mb-1"
                 >
-                  Next Train Leaves At
+                  Next Train Leaves At (Arrival Day)
                 </label>
                 <div className="relative">
                   <Clock className="h-4 w-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
@@ -298,7 +331,7 @@ export function SetupPage({ activeScenario, onSubmit, isLoading, errorMessage }:
           {isLoading ? (
             <>
               <Loader2 className="h-4 w-4 animate-spin" />
-              Mapping All Stations &amp; Route...
+              Loading Scheduled Stops &amp; Live Map...
             </>
           ) : (
             <>

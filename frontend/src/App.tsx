@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useMemo, useState } from 'react';
 import { apiClient } from './api/client';
 import { Navbar } from './components/common/Navbar';
 import { AdminWeatherPage } from './pages/AdminWeatherPage';
@@ -28,6 +28,20 @@ export default function App() {
   const [isLoading, setIsLoading] = useState(false);
   const [isApplyingWeather, setIsApplyingWeather] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+
+  const corridorMidpoint = useMemo(() => {
+    if (journeyData && journeyData.sections.length > 0) {
+      const mid = journeyData.sections[Math.floor(journeyData.sections.length / 2)];
+      if (mid.lat != null && mid.lng != null) {
+        return {
+          lat: mid.lat,
+          lng: mid.lng,
+          label: `${mid.station_name} (${mid.station_code})`,
+        };
+      }
+    }
+    return { lat: 17.9784, lng: 79.5122, label: 'Central India Corridor' };
+  }, [journeyData]);
 
   const handlePlanJourney = async (payload: JourneyPlanRequest) => {
     setIsLoading(true);
@@ -116,6 +130,7 @@ export default function App() {
           <AdminWeatherPage
             activeScenario={activeScenario}
             hasActiveJourney={Boolean(journeyData)}
+            corridorMidpoint={corridorMidpoint}
             isApplying={isApplyingWeather}
             onApplyWeather={handleApplyAdminWeather}
             onSwitchToPassenger={() => setRoleMode('passenger')}

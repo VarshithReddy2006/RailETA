@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { MapPin } from 'lucide-react';
+import { MapPin, X } from 'lucide-react';
 import { searchIndianStations, type IndiaRailDataset } from '../../data/indiaRailData';
 
 interface StationPickerProps {
@@ -21,9 +21,11 @@ export function StationPicker({
 }: StationPickerProps) {
   const [query, setQuery] = useState(value);
   const [isOpen, setIsOpen] = useState(false);
+  const [isTyping, setIsTyping] = useState(false);
   const wrapperRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
+    setIsTyping(false);
     if (!dataset) {
       setQuery(value);
       return;
@@ -44,10 +46,9 @@ export function StationPicker({
 
   const suggestions = useMemo(() => {
     if (!dataset) return [];
-    // If input already matches "CODE — Name", search using empty or code
-    const searchToken = query.includes(' — ') ? query.split(' — ')[0] : query;
-    return searchIndianStations(dataset, searchToken, 12);
-  }, [dataset, query]);
+    const token = isTyping ? query : '';
+    return searchIndianStations(dataset, token, 16);
+  }, [dataset, query, isTyping]);
 
   return (
     <div ref={wrapperRef} className="relative">
@@ -60,35 +61,55 @@ export function StationPicker({
           id={id}
           type="text"
           value={query}
-          onFocus={() => setIsOpen(true)}
-          onChange={(e) => {
-            const val = e.target.value;
-            setQuery(val);
+          onFocus={(e) => {
             setIsOpen(true);
-            // If user types a raw code directly without clicking dropdown, still propagate uppercase
-            const maybeCode = val.split(' — ')[0].trim().toUpperCase();
-            if (maybeCode && maybeCode.length <= 6 && !val.includes(' ')) {
-              onChange(maybeCode);
-            }
+            e.target.select();
+          }}
+          onChange={(e) => {
+            setQuery(e.target.value);
+            setIsTyping(true);
+            setIsOpen(true);
           }}
           placeholder={placeholder}
           autoComplete="off"
-          className="w-full pl-9 pr-3 py-2.5 text-sm rounded-xl border border-slate-300 focus:outline-none focus:ring-2 focus:ring-slate-900/15 focus:border-slate-500"
+          className="w-full pl-9 pr-8 py-2.5 text-sm rounded-xl border border-slate-300 focus:outline-none focus:ring-2 focus:ring-slate-900/15 focus:border-slate-500"
         />
+        {query && (
+          <button
+            type="button"
+            aria-label={`Clear ${label}`}
+            onClick={() => {
+              setQuery('');
+              setIsTyping(true);
+              setIsOpen(true);
+            }}
+            className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 cursor-pointer"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        )}
       </div>
 
       {isOpen && suggestions.length > 0 && (
         <ul
           role="listbox"
-          className="absolute z-40 mt-1 w-full max-h-56 overflow-y-auto rounded-xl border border-slate-200 bg-white shadow-lg divide-y divide-slate-100"
+          className="absolute z-40 mt-1 w-full max-h-60 overflow-y-auto rounded-xl border border-slate-200 bg-white shadow-lg divide-y divide-slate-100"
         >
           {suggestions.map((st) => (
             <li key={st.c}>
               <button
                 type="button"
+                onMouseDown={(e) => {
+                  e.preventDefault();
+                  onChange(st.c);
+                  setQuery(`${st.c} — ${st.n}`);
+                  setIsTyping(false);
+                  setIsOpen(false);
+                }}
                 onClick={() => {
                   onChange(st.c);
                   setQuery(`${st.c} — ${st.n}`);
+                  setIsTyping(false);
                   setIsOpen(false);
                 }}
                 className="w-full px-3 py-2 text-left hover:bg-slate-50 flex items-center justify-between gap-2 cursor-pointer"

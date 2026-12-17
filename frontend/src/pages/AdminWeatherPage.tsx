@@ -2,6 +2,7 @@ import { useState } from 'react';
 import {
   CheckCircle2,
   CloudFog,
+  CloudLightning,
   CloudRain,
   Eye,
   Loader2,
@@ -9,11 +10,13 @@ import {
   Sun,
   Wind,
 } from 'lucide-react';
+import { fetchLiveCorridorWeather, type LiveWeatherReport } from '../api/weatherApi';
 import type { ScenarioInput, ScenarioPresetId } from '../types/api';
 
 interface AdminWeatherPageProps {
   activeScenario: ScenarioInput;
   hasActiveJourney: boolean;
+  corridorMidpoint: { lat: number; lng: number; label: string };
   isApplying: boolean;
   onApplyWeather: (scenario: ScenarioInput) => Promise<void>;
   onSwitchToPassenger: () => void;
@@ -43,7 +46,7 @@ const WEATHER_OPTIONS: Array<{
   {
     id: 'winter_fog',
     title: 'Winter Fog',
-    subtitle: 'Reduced visibility in Kazipet–Warangal zone · +35 min delay',
+    subtitle: 'Reduced visibility along fog zone · +35 min delay',
     defaultDelay: 35,
     icon: CloudFog,
   },
@@ -59,6 +62,7 @@ const WEATHER_OPTIONS: Array<{
 export function AdminWeatherPage({
   activeScenario,
   hasActiveJourney,
+  corridorMidpoint,
   isApplying,
   onApplyWeather,
   onSwitchToPassenger,
@@ -70,10 +74,33 @@ export function AdminWeatherPage({
   const [simulateStale, setSimulateStale] = useState(Boolean(activeScenario.simulate_stale));
   const [savedBanner, setSavedBanner] = useState(false);
 
+  const [isFetchingWeather, setIsFetchingWeather] = useState(false);
+  const [liveWeather, setLiveWeather] = useState<LiveWeatherReport | null>(null);
+  const [weatherError, setWeatherError] = useState<string | null>(null);
+
   const handleSelectWeather = (opt: (typeof WEATHER_OPTIONS)[number]) => {
     setPresetId(opt.id);
     setDelayMinutes(opt.defaultDelay);
     setSavedBanner(false);
+  };
+
+  const handleSyncLiveWeather = async () => {
+    setIsFetchingWeather(true);
+    setWeatherError(null);
+    setSavedBanner(false);
+    try {
+      const report = await fetchLiveCorridorWeather(
+        corridorMidpoint.lat,
+        corridorMidpoint.lng
+      );
+      setLiveWeather(report);
+      setPresetId(report.recommendedPreset);
+      setDelayMinutes(report.recommendedDelayMinutes);
+    } catch (err) {
+      setWeatherError(err instanceof Error ? err.message : 'Failed to fetch live weather.');
+    } finally {
+      setIsFetchingWeather(false);
+    }
   };
 
   const handleApply = async () => {
@@ -89,20 +116,18 @@ export function AdminWeatherPage({
 
   return (
     <div className="max-w-3xl mx-auto px-4 sm:px-6 py-8 space-y-6">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <div className="inline-flex items-center gap-1.5 text-xs font-bold uppercase tracking-wider text-amber-800 bg-amber-50 border border-amber-200 px-2.5 py-1 rounded-full mb-2">
-            <Shield className="h-3.5 w-3.5" />
-            Admin Weather &amp; Corridor Control
-          </div>
-          <h1 className="text-2xl font-bold text-slate-900 tracking-tight">
-            Set Corridor Weather &amp; Delay Conditions
-          </h1>
-          <p className="text-sm text-slate-600 mt-1">
-            Configure weather and disruption parameters here. Passengers only see the resulting
-            live route map and arrival/connection impact.
-          </p>
+      <div>
+        <div className="inline-flex items-center gap-1.5 text-xs font-bold uppercase tracking-wider text-amber-800 bg-amber-50 border border-amber-200 px-2.5 py-1 rounded-full mb-2">
+          <Shield className="h-3.5 w-3.5" />
+          Admin Weather &amp; Corridor Control
         </div>
+        <h1 className="text-2xl font-bold text-slate-900 tracking-tight">
+          Set Corridor Weather &amp; Delay Conditions
+        </h1>
+        <p className="text-sm text-slate-600 mt-1">
+          Configure weather manually or pull real-time weather via Open-Meteo API. Passengers only
+          see the resulting live route map and arrival/connection impact.
+        </p>
       </div>
 
       {savedBanner && (
@@ -125,6 +150,34 @@ export function AdminWeatherPage({
         </div>
       )}
 
+      {/* Live Weather API Card (Open-Meteo) */}
+      <div className="bg-sky-50/70 rounded-2xl border border-sky-200 p-5 flex flex-wrap items-center justify-between gap-4">
+        <div className="space-y-1">
+          <div className="flex items-center gap-2 text-sm font-bold text-sky-950">
+            <CloudLightning className="h-4 w-4 text-sky-700" />
+            Live Weather API (Open-Meteo · {corridorMidpoint.label})
+          </div>
+          {liveWeather ? (
+            <p className="text-xs text-sky-900 font-medium">{liveWeather.summary}</p>
+          ) : (
+            <p className="text-xs text-sky-800">
+              Pull real-time temperature, visibility &amp; precipitation to auto-set the simulation.
+            </p>
+          )}
+          {weatherError && <p className="text-xs text-red-700">{weatherError}</p>}
+        </div>
+
+        <button
+          type="button"
+          disabled={isFetchingWeather}
+          onClick={handleSyncLiveWeather}
+          className="px-3.5 py-2 rounded-xl bg-sky-700 hover:bg-sky-800 disabled:opacity-60 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer shrink-0"
+        >
+          {isFetchingWeather && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+          Sync Live Weather
+        </button>
+      </div>
+
       <div className="bg-white rounded-2xl border border-slate-200 shadow-xs p-6 space-y-6">
         <div className="space-y-3">
           <h2 className="text-sm font-bold text-slate-900">1. Select Corridor Weather</h2>
@@ -145,7 +198,9 @@ export function AdminWeatherPage({
                 >
                   <div
                     className={`p-2 rounded-lg shrink-0 ${
-                      selected ? 'bg-amber-200/80 text-amber-950' : 'bg-white text-slate-600 border border-slate-200'
+                      selected
+                        ? 'bg-amber-200/80 text-amber-950'
+                        : 'bg-white text-slate-600 border border-slate-200'
                     }`}
                   >
                     <Icon className="h-5 w-5" />
