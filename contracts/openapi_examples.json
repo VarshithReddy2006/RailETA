@@ -1,0 +1,197 @@
+{
+  "contract_version": "1.0.0",
+  "frozen_date": "2026-12-17",
+  "health_response": {
+    "status": "ok",
+    "version": "0.1.0",
+    "environment": "local"
+  },
+  "canonical_update_live_fresh": {
+    "train_id": "12728",
+    "station_code": "BZA",
+    "observed_at": "2026-12-18T18:10:00Z",
+    "scheduled_arrival": "2026-12-18T17:55:00Z",
+    "actual_or_reported_arrival": "2026-12-18T18:10:00Z",
+    "delay_minutes": 15,
+    "source_type": "LIVE",
+    "source_name": "Approved Feed Adapter",
+    "retrieved_at": "2026-12-18T18:14:00Z",
+    "quality_flags": []
+  },
+  "canonical_update_stale": {
+    "train_id": "12302",
+    "station_code": "CNB",
+    "observed_at": "2026-12-18T16:00:00Z",
+    "scheduled_arrival": "2026-12-18T15:30:00Z",
+    "actual_or_reported_arrival": "2026-12-18T16:00:00Z",
+    "delay_minutes": 30,
+    "source_type": "HISTORICAL",
+    "source_name": "Archived Replay Fixture",
+    "retrieved_at": "2026-12-18T16:22:00Z",
+    "quality_flags": ["STALE"]
+  },
+  "journey_plan_request_at_risk": {
+    "train_id": "12728",
+    "origin_station": "HYB",
+    "destination_station": "VSKP",
+    "journey_date": "2026-12-18",
+    "connection": {
+      "departure_at": "2026-12-19T00:55:00Z",
+      "minimum_transfer_minutes": 25,
+      "transfer_source": "USER_CONFIGURED"
+    },
+    "scenario": {
+      "mode": "SIMULATED",
+      "preset_id": "winter_fog",
+      "initial_delay_minutes": 35,
+      "disruption_factor": 1.25,
+      "simulate_stale": false
+    }
+  },
+  "journey_plan_response_at_risk": {
+    "journey_id": "jr_abc123",
+    "train_id": "12728",
+    "origin_station": "HYB",
+    "destination_station": "VSKP",
+    "journey_date": "2026-12-18",
+    "status": "PREDICTED",
+    "source": {
+      "type": "SIMULATED",
+      "name": "RailETA Golden Corridor Fixture",
+      "observed_at": null,
+      "retrieved_at": "2026-12-18T12:00:00Z",
+      "freshness": "NOT_APPLICABLE",
+      "age_minutes": null
+    },
+    "arrival": {
+      "scheduled_at": "2026-12-18T23:30:00Z",
+      "p10": "2026-12-18T23:55:00Z",
+      "p50": "2026-12-19T00:15:00Z",
+      "p90": "2026-12-19T00:40:00Z"
+    },
+    "sections": [
+      {
+        "station_code": "HYB",
+        "station_name": "HYDERABAD DECCAN",
+        "scheduled_arrival": "2026-12-18T11:30:00Z",
+        "predicted_p10": "2026-12-18T12:00:00Z",
+        "predicted_p50": "2026-12-18T12:05:00Z",
+        "predicted_p90": "2026-12-18T12:12:00Z",
+        "dwell_minutes": 0,
+        "delay_minutes_p50": 35,
+        "is_disrupted": false,
+        "lat": 17.3934,
+        "lng": 78.4674,
+        "is_major_stop": true
+      },
+      {
+        "station_code": "VSKP",
+        "station_name": "VISHAKAPATNAM",
+        "scheduled_arrival": "2026-12-18T23:30:00Z",
+        "predicted_p10": "2026-12-18T23:55:00Z",
+        "predicted_p50": "2026-12-19T00:15:00Z",
+        "predicted_p90": "2026-12-19T00:40:00Z",
+        "dwell_minutes": 0,
+        "delay_minutes_p50": 45,
+        "is_disrupted": true,
+        "lat": 17.7216,
+        "lng": 83.2895,
+        "is_major_stop": true
+      }
+    ],
+    "connection": {
+      "risk_band": "AT_RISK",
+      "departure_at": "2026-12-19T00:55:00Z",
+      "minimum_transfer_minutes": 25,
+      "transfer_source": "USER_CONFIGURED",
+      "buffer_p50_minutes": 15,
+      "buffer_p90_minutes": -10,
+      "reason": "The median estimate fits (+15 min buffer), but the P90 later-arrival range misses the 25 min transfer buffer by 10 min."
+    },
+    "alternatives": [
+      {
+        "train_id": "58525",
+        "train_name": "Palasa Visakhapatnam Passenger (Fixture)",
+        "departure_at": "2026-12-19T01:30:00Z",
+        "buffer_after_p90_minutes": 25,
+        "source_name": "RailETA Timetable Fixture",
+        "retrieved_at": "2026-12-18T12:00:00Z"
+      }
+    ],
+    "drivers": [
+      {
+        "factor": "Initial Delay Anchor",
+        "impact_label": "+35 min",
+        "description": "Anchored to simulated initial delay of 35 minutes at origin."
+      },
+      {
+        "factor": "Winter Fog Scenario Disruption",
+        "impact_label": "+10 min",
+        "description": "Simulated disruption factor 1.25 widens downstream runtime uncertainty."
+      },
+      {
+        "factor": "Data Provenance Notice",
+        "impact_label": "SIMULATED",
+        "description": "Forecast is generated from a simulated demo scenario, not live railway telemetry."
+      }
+    ],
+    "method": "BASELINE",
+    "model_version": "baseline-v1.0",
+    "warnings": ["SIMULATED_INPUT"]
+  },
+  "simulate_request": {
+    "preset_id": "severe_fog",
+    "delay_minutes": 65,
+    "disruption_factor": 1.5,
+    "simulate_stale": false
+  },
+  "alert_subscription_request": {
+    "destination": "passenger-demo@example.com",
+    "channel": "EMAIL",
+    "threshold": "AT_RISK"
+  },
+  "alert_subscription_response": {
+    "alert_id": "al_demo01",
+    "journey_id": "jr_abc123",
+    "status": "PENDING_CONFIRMATION",
+    "destination": "passenger-demo@example.com",
+    "channel": "EMAIL",
+    "threshold": "AT_RISK",
+    "notice": "SNS confirmation email sent. Alerts depend on update availability; verify with official railway sources."
+  },
+  "train_updates_response": {
+    "train_id": "12728",
+    "source_type": "SIMULATED",
+    "source_name": "RailETA Golden Corridor Fixture",
+    "freshness_status": "NOT_APPLICABLE",
+    "retrieved_at": "2026-12-18T12:00:00Z",
+    "updates": [
+      {
+        "train_id": "12728",
+        "station_code": "HYB",
+        "observed_at": "2026-12-18T11:55:00Z",
+        "scheduled_arrival": "2026-12-18T11:30:00Z",
+        "actual_or_reported_arrival": "2026-12-18T11:55:00Z",
+        "delay_minutes": 25,
+        "source_type": "SIMULATED",
+        "source_name": "RailETA Golden Corridor Fixture",
+        "retrieved_at": "2026-12-18T12:00:00Z",
+        "quality_flags": ["SIMULATED_INPUT"]
+      }
+    ]
+  },
+  "transfer_config_response_fallback": {
+    "station_code": "VSKP",
+    "minimum_transfer_minutes": 25,
+    "transfer_source": "USER_CONFIGURED",
+    "confidence": "USER_FALLBACK",
+    "note": "Station-specific minimum transfer time is unavailable; using conservative user-configured estimate."
+  },
+  "error_envelope": {
+    "error": {
+      "code": "INVALID_TIMESTAMP",
+      "message": "observed_at must include an explicit timezone offset (ISO-8601).",
+      "request_id": "req_01JFAKE"
+    }
+  }
+}
