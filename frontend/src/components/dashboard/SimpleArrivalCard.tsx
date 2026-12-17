@@ -1,0 +1,87 @@
+import { Clock } from 'lucide-react';
+import type { JourneyPlanResponse } from '../../types/api';
+import { formatLocalTime, getLocalTimezoneShort, toEpochMinutes } from '../../utils/timeFormat';
+import { ProvenanceBadge } from '../common/ProvenanceBadge';
+
+interface SimpleArrivalCardProps {
+  data: JourneyPlanResponse;
+}
+
+export function SimpleArrivalCard({ data }: SimpleArrivalCardProps) {
+  const { arrival, source, destination_station } = data;
+  const tz = getLocalTimezoneShort();
+
+  const schedMin = toEpochMinutes(arrival.scheduled_at);
+  const p10Min = toEpochMinutes(arrival.p10);
+  const p50Min = toEpochMinutes(arrival.p50);
+  const p90Min = toEpochMinutes(arrival.p90);
+
+  const delayMin = Math.max(0, p50Min - schedMin);
+  const maxSpan = Math.max(30, p90Min - schedMin + 10);
+  const p10Pct = Math.min(100, Math.max(0, ((p10Min - schedMin) / maxSpan) * 100));
+  const p50Pct = Math.min(100, Math.max(0, ((p50Min - schedMin) / maxSpan) * 100));
+  const p90Pct = Math.min(100, Math.max(0, ((p90Min - schedMin) / maxSpan) * 100));
+
+  return (
+    <section className="bg-white rounded-2xl border border-slate-200 p-5 shadow-xs space-y-4">
+      <div className="flex items-center justify-between gap-2">
+        <span className="text-xs font-semibold uppercase tracking-wide text-slate-500">
+          Expected Arrival at {destination_station}
+        </span>
+        <ProvenanceBadge sourceType={source.type} compact />
+      </div>
+
+      <div className="flex flex-wrap items-baseline gap-3">
+        <span className="text-4xl font-extrabold tracking-tight tabular-nums text-slate-900">
+          {formatLocalTime(arrival.p50)}
+        </span>
+        <span className="text-sm font-medium text-slate-500">{tz}</span>
+        <span
+          className={`text-xs font-bold px-2.5 py-1 rounded-full ${
+            delayMin >= 40
+              ? 'bg-red-100 text-red-800'
+              : delayMin >= 15
+                ? 'bg-amber-100 text-amber-900'
+                : 'bg-emerald-100 text-emerald-800'
+          }`}
+        >
+          {delayMin > 0 ? `+${delayMin} min late` : 'On Time'}
+        </span>
+      </div>
+
+      <p className="text-sm text-slate-600">
+        Usually arrives between{' '}
+        <strong className="text-slate-900 tabular-nums">
+          {formatLocalTime(arrival.p10)} – {formatLocalTime(arrival.p90)}
+        </strong>{' '}
+        <span className="text-slate-500">
+          (Scheduled: {formatLocalTime(arrival.scheduled_at)})
+        </span>
+      </p>
+
+      {/* Simple Visual Time Window Bar (No confusing graph axes) */}
+      <div className="pt-1 space-y-1.5">
+        <div className="relative h-3 w-full rounded-full bg-slate-100 overflow-hidden">
+          <div
+            className="absolute top-0 bottom-0 bg-amber-300/70 rounded-full"
+            style={{
+              left: `${p10Pct}%`,
+              width: `${Math.max(4, p90Pct - p10Pct)}%`,
+            }}
+          />
+          <div
+            className="absolute top-0 bottom-0 w-1.5 bg-slate-900 rounded-full"
+            style={{ left: `calc(${p50Pct}% - 3px)` }}
+          />
+        </div>
+        <div className="flex items-center justify-between text-[11px] text-slate-500 tabular-nums">
+          <span className="inline-flex items-center gap-1">
+            <Clock className="h-3 w-3" />
+            Scheduled {formatLocalTime(arrival.scheduled_at)}
+          </span>
+          <span>Latest likely {formatLocalTime(arrival.p90)}</span>
+        </div>
+      </div>
+    </section>
+  );
+}
