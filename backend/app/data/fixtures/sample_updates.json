@@ -1,0 +1,26 @@
+[
+  {
+    "train_id": "12728",
+    "station_code": "KZJ",
+    "observed_at": "2026-12-18T14:05:00Z",
+    "scheduled_arrival": "2026-12-18T14:00:00Z",
+    "actual_or_reported_arrival": "2026-12-18T14:05:00Z",
+    "delay_minutes": 5,
+    "source_type": "HISTORICAL",
+    "source_name": "RailETA Historical Replay Fixture",
+    "retrieved_at": "2026-12-18T14:10:00Z",
+    "quality_flags": []
+  },
+  {
+    "train_id": "12302",
+    "station_code": "CNB",
+    "observed_at": "2026-12-18T16:07:00Z",
+    "scheduled_arrival": "2026-12-18T16:07:00Z",
+    "actual_or_reported_arrival": "2026-12-18T16:42:00Z",
+    "delay_minutes": 35,
+    "source_type": "HISTORICAL",
+    "source_name": "RailETA Historical Replay Fixture",
+    "retrieved_at": "2026-12-18T16:30:00Z",
+    "quality_flags": ["STALE"]
+  }
+]

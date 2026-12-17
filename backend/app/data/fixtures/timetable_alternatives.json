@@ -1,0 +1,197 @@
+{
+  "fixture_version": "1.0.0",
+  "source_type": "HISTORICAL",
+  "source_name": "RailETA India Timetable (DataMeet Fixture)",
+  "alternatives_by_station": {
+    "VSKP": [
+      {
+        "train_id": "17240",
+        "train_name": "Simhadri Express",
+        "train_type": "Exp",
+        "departure_station": "VSKP",
+        "final_destination_station": "GNT",
+        "final_destination_name": "GUNTUR JN",
+        "departure_hhmm": "07:10",
+        "expected_arrival_hhmm": "15:30",
+        "duration_minutes": 500,
+        "source_type": "HISTORICAL",
+        "source_name": "RailETA India Timetable (DataMeet Fixture)",
+        "retrieved_at": "2026-12-17T12:00:00Z"
+      },
+      {
+        "train_id": "17016",
+        "train_name": "Visakha Express",
+        "train_type": "Exp",
+        "departure_station": "VSKP",
+        "final_destination_station": "BBS",
+        "final_destination_name": "BHUBANESWAR",
+        "departure_hhmm": "07:35",
+        "expected_arrival_hhmm": "15:25",
+        "duration_minutes": 1345,
+        "source_type": "HISTORICAL",
+        "source_name": "RailETA India Timetable (DataMeet Fixture)",
+        "retrieved_at": "2026-12-17T12:00:00Z"
+      },
+      {
+        "train_id": "08569",
+        "train_name": "Visakhapatnam-Kollam Sabarimalai Special",
+        "train_type": "Exp",
+        "departure_station": "VSKP",
+        "final_destination_station": "QLN",
+        "final_destination_name": "KOLLAM JN",
+        "departure_hhmm": "09:00",
+        "expected_arrival_hhmm": "15:30",
+        "duration_minutes": 1830,
+        "source_type": "HISTORICAL",
+        "source_name": "RailETA India Timetable (DataMeet Fixture)",
+        "retrieved_at": "2026-12-17T12:00:00Z"
+      },
+      {
+        "train_id": "57226",
+        "train_name": "Visakhapatnam Vijayawada Passenger",
+        "train_type": "Pass",
+        "departure_station": "VSKP",
+        "final_destination_station": "BZA",
+        "final_destination_name": "VIJAYAWADA JN",
+        "departure_hhmm": "09:15",
+        "expected_arrival_hhmm": "18:55",
+        "duration_minutes": 580,
+        "source_type": "HISTORICAL",
+        "source_name": "RailETA India Timetable (DataMeet Fixture)",
+        "retrieved_at": "2026-12-17T12:00:00Z"
+      },
+      {
+        "train_id": "12889",
+        "train_name": "TATANAGAR - YESVANTPUR SF Exp",
+        "train_type": "",
+        "departure_station": "VSKP",
+        "final_destination_station": "YPR",
+        "final_destination_name": "YESVANTPUR JN",
+        "departure_hhmm": "10:05",
+        "expected_arrival_hhmm": "05:00",
+        "duration_minutes": 3180,
+        "source_type": "HISTORICAL",
+        "source_name": "RailETA India Timetable (DataMeet Fixture)",
+        "retrieved_at": "2026-12-17T12:00:00Z"
+      }
+    ],
+    "HWH": [
+      {
+        "train_id": "37355",
+        "train_name": "Howrah-Tarakeswar Local",
+        "train_type": "MEMU",
+        "departure_station": "HWH",
+        "final_destination_station": "TAK",
+        "final_destination_name": "Tarakeswar",
+        "departure_hhmm": "10:20",
+        "expected_arrival_hhmm": "11:50",
+        "duration_minutes": 90,
+        "source_type": "HISTORICAL",
+        "source_name": "RailETA India Timetable (DataMeet Fixture)",
+        "retrieved_at": "2026-12-17T12:00:00Z"
+      },
+      {
+        "train_id": "38433",
+        "train_name": "Howrah Panskura EMU",
+        "train_type": "MEMU",
+        "departure_station": "HWH",
+        "final_destination_station": "PKU",
+        "final_destination_name": "PANSKURA",
+        "departure_hhmm": "13:05",
+        "expected_arrival_hhmm": "14:55",
+        "duration_minutes": 110,
+        "source_type": "HISTORICAL",
+        "source_name": "RailETA India Timetable (DataMeet Fixture)",
+        "retrieved_at": "2026-12-17T12:00:00Z"
+      },
+      {
+        "train_id": "12305",
+        "train_name": "Howrah-New Delhi Rajdhani Express",
+        "train_type": "Raj",
+        "departure_station": "HWH",
+        "final_destination_station": "NDLS",
+        "final_destination_name": "NEW DELHI",
+        "departure_hhmm": "14:05",
+        "expected_arrival_hhmm": "09:55",
+        "duration_minutes": 1190,
+        "source_type": "HISTORICAL",
+        "source_name": "RailETA India Timetable (DataMeet Fixture)",
+        "retrieved_at": "2026-12-17T12:00:00Z"
+      },
+      {
+        "train_id": "12663",
+        "train_name": "Howrah-Tiruchirappalli Express",
+        "train_type": "SF",
+        "departure_station": "HWH",
+        "final_destination_station": "TPJ",
+        "final_destination_name": "TIRUCHIRAPPALLI",
+        "departure_hhmm": "16:10",
+        "expected_arrival_hhmm": "04:25",
+        "duration_minutes": 2175,
+        "source_type": "HISTORICAL",
+        "source_name": "RailETA India Timetable (DataMeet Fixture)",
+        "retrieved_at": "2026-12-17T12:00:00Z"
+      },
+      {
+        "train_id": "53047",
+        "train_name": "Viswabharati Fast Passenger",
+        "train_type": "Pass",
+        "departure_station": "HWH",
+        "final_destination_station": "RPH",
+        "final_destination_name": "RAMPUR HAT",
+        "departure_hhmm": "16:40",
+        "expected_arrival_hhmm": "21:35",
+        "duration_minutes": 295,
+        "source_type": "HISTORICAL",
+        "source_name": "RailETA India Timetable (DataMeet Fixture)",
+        "retrieved_at": "2026-12-17T12:00:00Z"
+      }
+    ],
+    "TPTY": [
+      {
+        "train_id": "17209",
+        "train_name": "BANGALORE - KAKINADA TOWN Seshadri Exp",
+        "train_type": "Exp",
+        "departure_station": "TPTY",
+        "final_destination_station": "CCT",
+        "final_destination_name": "KAKINADA TOWN",
+        "departure_hhmm": "20:00",
+        "expected_arrival_hhmm": "08:45",
+        "duration_minutes": 1165,
+        "source_type": "HISTORICAL",
+        "source_name": "RailETA India Timetable (DataMeet Fixture)",
+        "retrieved_at": "2026-12-17T12:00:00Z"
+      }
+    ],
+    "HYB": [
+      {
+        "train_id": "12728",
+        "train_name": "Godavari SF Express",
+        "train_type": "SF",
+        "departure_station": "HYB",
+        "final_destination_station": "VSKP",
+        "final_destination_name": "VISHAKAPATNAM",
+        "departure_hhmm": "17:15",
+        "expected_arrival_hhmm": "05:50",
+        "duration_minutes": 755,
+        "source_type": "HISTORICAL",
+        "source_name": "RailETA India Timetable (DataMeet Fixture)",
+        "retrieved_at": "2026-12-17T12:00:00Z"
+      },
+      {
+        "train_id": "12720",
+        "train_name": "HYDERABAD DECCAN - AJMER SF Exp",
+        "train_type": "SF",
+        "departure_station": "HYB",
+        "final_destination_station": "AII",
+        "final_destination_name": "AJMER JN",
+        "departure_hhmm": "20:30",
+        "expected_arrival_hhmm": "03:05",
+        "duration_minutes": 1835,
+        "source_type": "HISTORICAL",
+        "source_name": "RailETA India Timetable (DataMeet Fixture)",
+        "retrieved_at": "2026-12-17T12:00:00Z"
+      }
+    ]
+  }
+}

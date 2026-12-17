@@ -1,0 +1,51 @@
+{
+  "fixture_version": "1.0.0",
+  "source_type": "SIMULATED",
+  "source_name": "RailETA Winter Hacks Scenario Presets",
+  "presets": {
+    "clear": {
+      "preset_id": "clear",
+      "label": "Clear Corridor (Baseline)",
+      "description": "Zero initial delay and nominal section runtimes across the corridor.",
+      "initial_delay_minutes": 0,
+      "disruption_factor": 1.0,
+      "simulate_stale": false,
+      "source_type": "SIMULATED",
+      "quality_flags": ["SIMULATED_INPUT"],
+      "expected_demo_band": "SAFE"
+    },
+    "moderate_delay": {
+      "preset_id": "moderate_delay",
+      "label": "Moderate Delay",
+      "description": "35-minute origin/en-route delay with mild congestion factor (1.10x) across remaining sections.",
+      "initial_delay_minutes": 35,
+      "disruption_factor": 1.1,
+      "simulate_stale": false,
+      "source_type": "SIMULATED",
+      "quality_flags": ["SIMULATED_INPUT"],
+      "expected_demo_band": "AT_RISK"
+    },
+    "winter_fog": {
+      "preset_id": "winter_fog",
+      "label": "Winter Fog Corridor",
+      "description": "35-minute delay plus winter fog visibility slowdown (1.25x) along fog-prone corridor sections.",
+      "initial_delay_minutes": 35,
+      "disruption_factor": 1.25,
+      "simulate_stale": false,
+      "source_type": "SIMULATED",
+      "quality_flags": ["SIMULATED_INPUT"],
+      "expected_demo_band": "AT_RISK"
+    },
+    "severe_fog": {
+      "preset_id": "severe_fog",
+      "label": "Severe Winter Fog",
+      "description": "65-minute initial delay with severe fog speed restrictions (1.50x) causing downstream delay growth.",
+      "initial_delay_minutes": 65,
+      "disruption_factor": 1.5,
+      "simulate_stale": false,
+      "source_type": "SIMULATED",
+      "quality_flags": ["SIMULATED_INPUT"],
+      "expected_demo_band": "HIGH_RISK"
+    }
+  }
+}
