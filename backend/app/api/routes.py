@@ -599,29 +599,37 @@ def subscribe_journey_alert(
     ttl_seconds = _SIMULATED_TTL_SECONDS if is_simulated else None
 
     sns_message_id: str | None = None
+    published = False
     if sns_publish is not None:
-        try:
-            publish_resp = sns_publish(subject, message) or {}
-            sns_message_id = publish_resp.get("MessageId")
-        except (ClientError, BotoCoreError) as exc:
-            logger.error(
-                "sns publish failed journey_id=%s alert_id=%s error=%s",
-                journey_id,
-                alert_id,
-                type(exc).__name__,
-            )
-            raise _http_error(
-                502,
-                "SNS_PUBLISH_FAILED",
-                "Could not publish alert notification via Amazon SNS.",
-            ) from exc
+        # Publish only when the threshold is met. The endpoint is unauthenticated and
+        # every publish fans out to all subscribers of the shared topic.
+        if triggered:
+            try:
+                publish_resp = sns_publish(subject, message) or {}
+                sns_message_id = publish_resp.get("MessageId")
+                published = True
+            except (ClientError, BotoCoreError) as exc:
+                logger.error(
+                    "sns publish failed journey_id=%s alert_id=%s error=%s",
+                    journey_id,
+                    alert_id,
+                    type(exc).__name__,
+                )
+                raise _http_error(
+                    502,
+                    "SNS_PUBLISH_FAILED",
+                    "Could not publish alert notification via Amazon SNS.",
+                ) from exc
 
         status = AlertStatus.SUBSCRIBED
         notice = (
-            "Alert triggered and published via Amazon SNS. "
+            "Alert triggered and published to the shared RailETA SNS topic. "
             if triggered
-            else "Subscription saved and test notification published via Amazon SNS. "
-        ) + "Confirm your SNS subscription email if not already confirmed; verify with official railway sources."
+            else "Alert saved; threshold not met, so nothing was published. "
+        ) + (
+            "Notifications go to the topic's confirmed subscribers, not to the address "
+            "entered here. Verify with official railway sources."
+        )
     else:
         status = AlertStatus.PENDING_CONFIRMATION
         notice = (
@@ -643,7 +651,7 @@ def subscribe_journey_alert(
         **response.model_dump(mode="json"),
         "enabled": True,
         "triggered": triggered,
-        "last_sent_at": datetime.now(timezone.utc).isoformat() if sns_publish is not None else None,
+        "last_sent_at": datetime.now(timezone.utc).isoformat() if published else None,
         "sns_message_id": sns_message_id,
     }
     repo.save_alert(
@@ -658,7 +666,7 @@ def subscribe_journey_alert(
         record["journey_id"],
         alert_id,
         body.threshold.value,
-        sns_publish is not None,
+        published,
     )
     return response
 

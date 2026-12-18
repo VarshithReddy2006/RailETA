@@ -19,7 +19,6 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from mangum import Mangum
-from starlette.datastructures import State
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from app.api.routes import router, validate_runtime_config
@@ -160,7 +159,7 @@ class PayloadSizeLimitMiddleware:
             await self.app(scope, receive, send)
             return
 
-        request_id = getattr(scope.get("state"), "request_id", None)
+        request_id = (scope.get("state") or {}).get("request_id")
         headers = {k.lower(): v for k, v in (scope.get("headers") or [])}
         raw_cl = headers.get(b"content-length")
         content_length = 0
@@ -251,10 +250,10 @@ class RequestContextMiddleware:
 
         request_id = _request_id_from_scope(scope)
         state = scope.get("state")
-        if not isinstance(state, State):
-            state = State()
+        if not isinstance(state, dict):
+            state = {}
             scope["state"] = state
-        state.request_id = request_id
+        state["request_id"] = request_id
 
         status_code = 500
         response_started = False

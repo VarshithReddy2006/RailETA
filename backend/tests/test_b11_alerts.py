@@ -73,6 +73,28 @@ def test_subscribe_alert_publishes_to_sns_and_persists_masked_alert(
     assert "passenger-demo@example.com" not in json.dumps(stored, default=str)
 
 
+def test_subscribe_alert_does_not_publish_when_threshold_not_met(
+    alert_env: tuple[TestClient, FakeDynamoTable, list[dict[str, str]]],
+) -> None:
+    client, _, published = alert_env
+
+    plan_req = json.loads(json.dumps(_EXAMPLES["journey_plan_request_at_risk"]))
+    plan_req["journey_date"] = "2099-12-18"
+    plan_req["connection"]["departure_at"] = "2099-12-25T00:55:00Z"
+    planned = JourneyPlanResponse.model_validate(
+        client.post("/v1/journeys/plan", json=plan_req).json()
+    )
+    assert planned.connection is not None
+    assert planned.connection.risk_band.value not in {"HIGH_RISK", "DEPARTED"}
+
+    resp = client.post(
+        f"/v1/journeys/{planned.journey_id}/alerts",
+        json={"destination": "passenger-demo@example.com", "channel": "EMAIL", "threshold": "HIGH_RISK"},
+    )
+    assert resp.status_code == 200
+    assert published == []
+    assert "nothing was published" in resp.json()["notice"]
+
 def test_subscribe_alert_returns_404_for_missing_journey(
     alert_env: tuple[TestClient, FakeDynamoTable, list[dict[str, str]]],
 ) -> None:
