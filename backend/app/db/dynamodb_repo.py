@@ -92,7 +92,8 @@ def mask_email(value: str) -> str:
     cleaned = value.strip()
     match = _EMAIL_RE.fullmatch(cleaned)
     if not match:
-        return cleaned
+        # Not an email (for example an SMS number): never store it in plain text.
+        return f"***{cleaned[-2:]}" if len(cleaned) >= 6 else "***"
     local, domain = match.groups()
     if len(local) <= 2:
         masked_local = f"{local[0]}***"
@@ -405,49 +406,86 @@ class JourneyRepository:
         self._table.put_item(Item=_to_dynamo_value(item))
         return _from_dynamo_value(item)
 
-    def get_journey(self, journey_id: str) -> dict[str, Any] | None:
-        """Query ``PK=JOURNEY#{journey_id}`` and return ``META`` + latest ``PREDICTION#``."""
-        pk = self.journey_pk(journey_id)
-        items: list[dict[str, Any]] = []
-        query_kwargs: dict[str, Any] = {
-            "KeyConditionExpression": Key("PK").eq(pk),
-            "ConsistentRead": True,
-        }
+    @staticmethod
+    def _is_expired(item: Mapping[str, Any], now_epoch: int) -> bool:
+        """DynamoDB deletes TTL items lazily (up to ~48h), so also filter on read."""
+        ttl = item.get("ttl")
+        return ttl is not None and int(ttl) <= now_epoch
 
-        while True:
-            response = self._table.query(**query_kwargs)
-            items.extend(response.get("Items") or [])
-            last_key = response.get("LastEvaluatedKey")
-            if not last_key:
-                break
-            query_kwargs["ExclusiveStartKey"] = last_key
+    def refresh_journey_ttl(self, journey_id: str, ttl_seconds: int) -> bool:
+        """Extend the TTL of a simulated journey's ``META`` item. No-op without a TTL."""
+        if ttl_seconds <= 0:
+            raise ValueError("ttl_seconds must be a positive integer.")
+        key = {"PK": self.journey_pk(journey_id), "SK": "META"}
+        raw = self._table.get_item(Key=key, ConsistentRead=True).get("Item")
+        if not raw or raw.get("ttl") is None:
+            return False
+        now = datetime.now(timezone.utc)
+        raw["ttl"] = int(now.timestamp()) + int(ttl_seconds)
+        raw["updated_at"] = normalize_utc_iso(now)
+        self._table.put_item(Item=raw)
+        return True
 
-        if not items:
-            return None
+    def get_journey(
+        self, journey_id: str, *, include_alerts: bool = True
+    ) -> dict[str, Any] | None:
+        """Return ``META``, the latest ``PREDICTION#`` and (optionally) alerts.
 
-        meta_item: dict[str, Any] | None = None
-        prediction_items: list[dict[str, Any]] = []
+        Reads ``META`` with ``GetItem`` and the newest prediction with a
+        one-item descending query, so cost does not grow with the number of
+        prediction runs. Expired (TTL) items are treated as absent.
+        """
+        clean_id = _require_identifier(journey_id, "journey_id")
+        pk = self.journey_pk(clean_id)
+        now_epoch = int(datetime.now(timezone.utc).timestamp())
+
+        meta_raw = self._table.get_item(
+            Key={"PK": pk, "SK": "META"}, ConsistentRead=True
+        ).get("Item")
+        meta_item = (
+            _from_dynamo_value(meta_raw)
+            if meta_raw and not self._is_expired(meta_raw, now_epoch)
+            else None
+        )
+
+        latest_response = self._table.query(
+            KeyConditionExpression=Key("PK").eq(pk) & Key("SK").begins_with("PREDICTION#"),
+            ConsistentRead=True,
+            ScanIndexForward=False,
+            Limit=1,
+        )
+        latest_raw = next(iter(latest_response.get("Items") or []), None)
+        latest_item = (
+            _from_dynamo_value(latest_raw)
+            if latest_raw and not self._is_expired(latest_raw, now_epoch)
+            else None
+        )
+
         alert_items: list[dict[str, Any]] = []
+        if include_alerts:
+            query_kwargs: dict[str, Any] = {
+                "KeyConditionExpression": Key("PK").eq(pk) & Key("SK").begins_with("ALERT#"),
+                "ConsistentRead": True,
+            }
+            while True:
+                response = self._table.query(**query_kwargs)
+                alert_items.extend(
+                    _from_dynamo_value(item)
+                    for item in (response.get("Items") or [])
+                    if not self._is_expired(item, now_epoch)
+                )
+                last_key = response.get("LastEvaluatedKey")
+                if not last_key:
+                    break
+                query_kwargs["ExclusiveStartKey"] = last_key
+            alert_items.sort(key=lambda item: str(item.get("SK", "")))
 
-        for raw_item in items:
-            sk = str(raw_item.get("SK", ""))
-            decoded = _from_dynamo_value(raw_item)
-            if sk == "META":
-                meta_item = decoded
-            elif sk.startswith("PREDICTION#"):
-                prediction_items.append(decoded)
-            elif sk.startswith("ALERT#"):
-                alert_items.append(decoded)
-
-        prediction_items.sort(key=lambda item: str(item.get("SK", "")), reverse=True)
-        alert_items.sort(key=lambda item: str(item.get("SK", "")))
-
-        if meta_item is None and not prediction_items and not alert_items:
+        if meta_item is None and latest_item is None and not alert_items:
             return None
 
         return {
-            "journey_id": _require_identifier(journey_id, "journey_id"),
+            "journey_id": clean_id,
             "meta": meta_item,
-            "latest_prediction": prediction_items[0] if prediction_items else None,
+            "latest_prediction": latest_item,
             "alerts": alert_items,
         }

@@ -22,7 +22,7 @@ from mangum import Mangum
 from starlette.datastructures import State
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from app.api.routes import router
+from app.api.routes import router, validate_runtime_config
 from app.contract import load_openapi_examples
 from app.schemas import ErrorDetail, ErrorEnvelope, HealthResponse
 
@@ -200,6 +200,8 @@ def _register_exception_handlers(app: FastAPI) -> None:
         loc = ".".join(str(part) for part in first.get("loc", []) if part != "body")
         msg = str(first.get("msg") or "Request validation failed.")
         detail_msg = f"{loc}: {msg}" if loc else msg
+        if len(errors) > 1:
+            detail_msg += f" (and {len(errors) - 1} more)"
         envelope = ErrorEnvelope(
             error=ErrorDetail(
                 code="VALIDATION_ERROR",
@@ -226,11 +228,16 @@ def _register_exception_handlers(app: FastAPI) -> None:
                 request_id=_request_id_from_request(request),
             )
         )
-        return JSONResponse(status_code=exc.status_code, content=envelope.model_dump(mode="json"))
+        return JSONResponse(
+            status_code=exc.status_code,
+            content=envelope.model_dump(mode="json"),
+            headers=exc.headers,
+        )
 
 
 def create_app() -> FastAPI:
     _configure_logging()
+    validate_runtime_config()
     origin = allowed_origin()
     app = FastAPI(title="RAILETA", version=app_version())
     # Added first, so it runs inside the correlation middleware.

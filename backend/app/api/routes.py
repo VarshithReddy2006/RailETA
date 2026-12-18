@@ -2,18 +2,19 @@
 
 from __future__ import annotations
 
-from datetime import date
-from decimal import Decimal
+from datetime import date, datetime, timezone
+import logging
 import math
 import os
-from typing import Any
+from typing import Annotated, Any
 import importlib.util
 import uuid
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Path, Query
 from pydantic import ValidationError
 
 from app.db import JourneyRepository
+from app.db.memory_table import InMemoryTable
 from app.schemas import (
     CanonicalUpdate,
     ConnectionAssessment,
@@ -42,9 +43,13 @@ from app.services import (
     get_train_updates,
     propagate_route,
 )
-from app.services.data_provider import load_sample_updates
+from app.services.data_provider import TimestampOrderError, load_sample_updates
 
 router = APIRouter()
+logger = logging.getLogger("raileta")
+
+# Bounded, '#'-free ids. Format stays loose so unknown ids return 404, not 422.
+JourneyId = Annotated[str, Path(pattern=r"^[A-Za-z0-9_-]{1,64}$")]
 
 _SIMULATED_TTL_SECONDS = 86400
 _VALID_PREDICTOR_MODES = frozenset({"BASELINE", "LIGHTGBM"})
@@ -60,6 +65,16 @@ def predictor_mode() -> str:
     return raw
 
 
+def validate_runtime_config() -> None:
+    """Fail at cold start, not on every request, when the environment is unusable."""
+    predictor_mode()
+    if os.environ.get("AWS_LAMBDA_FUNCTION_NAME", "").strip() and not (
+        os.environ.get("DYNAMODB_TABLE", "").strip()
+        or os.environ.get("DYNAMODB_TABLE_NAME", "").strip()
+    ):
+        raise RuntimeError("DYNAMODB_TABLE environment variable is required in AWS Lambda.")
+
+
 def _resolve_effective_predictor_mode() -> tuple[str, list[str]]:
     """Safely fall back to BASELINE if LIGHTGBM is requested without the package."""
     requested = predictor_mode()
@@ -68,47 +83,7 @@ def _resolve_effective_predictor_mode() -> tuple[str, list[str]]:
     return requested, []
 
 
-class _LocalInMemoryTable:
-    """Process-local fallback table used only when DYNAMODB_TABLE is unset locally."""
-
-    name = "local-in-memory-journeys"
-
-    def __init__(self) -> None:
-        self._items: dict[tuple[str, str], dict[str, Any]] = {}
-
-    @staticmethod
-    def _clone(value: Any) -> Any:
-        if isinstance(value, dict):
-            return {k: _LocalInMemoryTable._clone(v) for k, v in value.items()}
-        if isinstance(value, list):
-            return [_LocalInMemoryTable._clone(v) for v in value]
-        if isinstance(value, Decimal):
-            return Decimal(str(value))
-        return value
-
-    def put_item(self, *, Item: dict[str, Any]) -> dict[str, Any]:
-        copied = self._clone(Item)
-        self._items[(copied["PK"], copied["SK"])] = copied
-        return {"ResponseMetadata": {"HTTPStatusCode": 200}}
-
-    def query(
-        self,
-        *,
-        KeyConditionExpression: Any,
-        ConsistentRead: bool = False,
-        ExclusiveStartKey: dict[str, str] | None = None,
-    ) -> dict[str, Any]:
-        del ConsistentRead, ExclusiveStartKey
-        pk_value = KeyConditionExpression._values[1]
-        matched = [
-            self._clone(item)
-            for (pk, _sk), item in sorted(self._items.items(), key=lambda entry: entry[0][1])
-            if pk == pk_value
-        ]
-        return {"Items": matched, "Count": len(matched)}
-
-
-_LOCAL_FALLBACK_TABLE = _LocalInMemoryTable()
+_LOCAL_FALLBACK_TABLE = InMemoryTable()
 _REPO_CACHE: dict[str, JourneyRepository] = {}
 
 
@@ -155,9 +130,7 @@ def _load_updates_for_route(
             train_id,
             freshness_threshold_minutes=freshness_threshold_minutes,
         )
-    except RecordValidationError as exc:
-        if "later than retrieved_at" not in str(exc):
-            raise
+    except TimestampOrderError:
         clean_train = train_id.strip().upper()
         fixture_times = [
             u.retrieved_at for u in load_sample_updates() if u.train_id == clean_train
@@ -313,11 +286,13 @@ def _build_plan_response(
             minimum_transfer_minutes=connection_input.minimum_transfer_minutes,
             transfer_source=connection_input.transfer_source,
         )
+        destination_tz = route["stops"][-1]["scheduled_arrival"].tzinfo
+        anchor_date = connection_input.departure_at.astimezone(destination_tz).date()
         alternatives = get_alternatives(
             arrival=propagation.arrival,
             destination_station=route["destination_station"],
             minimum_transfer_minutes=connection_input.minimum_transfer_minutes,
-            anchor_date=connection_input.departure_at.astimezone(route["stops"][-1]["scheduled_arrival"].tzinfo).date(),
+            anchor_date=anchor_date,
             exclude_train_id=route["train_id"],
         )
 
@@ -412,9 +387,13 @@ def plan_journey(
         ttl_seconds=ttl_seconds,
         is_simulated=is_simulated,
     )
+    # The sort key is the call time, not source.retrieved_at (which can be a fixed
+    # fixture time), so runs never overwrite each other and "latest" is by call.
+    # META and the first prediction are two writes; if the second fails, GET returns
+    # 404 until a simulate call writes a prediction.
     repo.save_prediction_run(
         journey_id,
-        response.source.retrieved_at,
+        datetime.now(timezone.utc),
         response,
         ttl_seconds=ttl_seconds,
         is_simulated=is_simulated,
@@ -424,12 +403,12 @@ def plan_journey(
 
 @router.get("/v1/journeys/{journey_id}", response_model=JourneyPlanResponse)
 def get_journey(
-    journey_id: str,
+    journey_id: JourneyId,
     repo: JourneyRepository = Depends(get_journey_repository),
 ) -> JourneyPlanResponse:
     """Load the latest persisted prediction for a journey from DynamoDB."""
     try:
-        record = repo.get_journey(journey_id)
+        record = repo.get_journey(journey_id, include_alerts=False)
     except ValueError as exc:
         raise _http_error(422, "INVALID_JOURNEY_ID", str(exc)) from exc
 
@@ -440,18 +419,21 @@ def get_journey(
     try:
         return JourneyPlanResponse.model_validate(latest_payload)
     except ValidationError as exc:
+        logger.error(
+            "corrupt journey prediction journey_id=%s errors=%d", journey_id, exc.error_count()
+        )
         raise _http_error(500, "CORRUPT_JOURNEY_RECORD", "Stored journey prediction is invalid.") from exc
 
 
 @router.post("/v1/journeys/{journey_id}/simulate", response_model=JourneyPlanResponse)
 def simulate_journey(
-    journey_id: str,
+    journey_id: JourneyId,
     body: SimulateRequest,
     repo: JourneyRepository = Depends(get_journey_repository),
 ) -> JourneyPlanResponse:
     """Re-run an existing journey under a simulated delay/fog scenario and persist it."""
     try:
-        record = repo.get_journey(journey_id)
+        record = repo.get_journey(journey_id, include_alerts=False)
     except ValueError as exc:
         raise _http_error(422, "INVALID_JOURNEY_ID", str(exc)) from exc
 
@@ -462,6 +444,9 @@ def simulate_journey(
     try:
         saved_req = JourneyPlanRequest.model_validate(meta_payload)
     except ValidationError as exc:
+        logger.error(
+            "corrupt journey metadata journey_id=%s errors=%d", journey_id, exc.error_count()
+        )
         raise _http_error(500, "CORRUPT_JOURNEY_RECORD", "Stored journey metadata is invalid.") from exc
 
     try:
@@ -492,11 +477,13 @@ def simulate_journey(
 
     repo.save_prediction_run(
         record["journey_id"],
-        response.source.retrieved_at,
+        datetime.now(timezone.utc),
         response,
         ttl_seconds=_SIMULATED_TTL_SECONDS,
         is_simulated=True,
     )
+    # Keep META alive as long as its newest prediction run.
+    repo.refresh_journey_ttl(record["journey_id"], _SIMULATED_TTL_SECONDS)
     return response
 
 

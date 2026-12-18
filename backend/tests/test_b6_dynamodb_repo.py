@@ -10,18 +10,17 @@ import pytest
 
 from app.contract import load_openapi_examples
 from app.db import JourneyRepository, mask_email, normalize_utc_iso
+from app.db.memory_table import InMemoryTable
 from app.schemas import JourneyPlanRequest, JourneyPlanResponse
 
 _EXAMPLES = load_openapi_examples()
 
 
-class FakeDynamoTable:
+class FakeDynamoTable(InMemoryTable):
     """In-memory single-table DynamoDB stub enforcing Decimal-only numbers."""
 
     def __init__(self, name: str = "raileta-journeys", page_size: int = 100) -> None:
-        self.name = name
-        self.page_size = page_size
-        self.items: dict[tuple[str, str], dict[str, Any]] = {}
+        super().__init__(name, page_size)
 
     @staticmethod
     def _assert_no_floats(value: Any) -> None:
@@ -36,50 +35,7 @@ class FakeDynamoTable:
 
     def put_item(self, *, Item: dict[str, Any]) -> dict[str, Any]:
         self._assert_no_floats(Item)
-        stored = json.loads(json.dumps(Item, default=str))
-        # Preserve Decimal/int types faithfully via recursive copy
-        stored = _copy_dynamo_types(Item)
-        self.items[(stored["PK"], stored["SK"])] = stored
-        return {"ResponseMetadata": {"HTTPStatusCode": 200}}
-
-    def query(
-        self,
-        *,
-        KeyConditionExpression: Any,
-        ConsistentRead: bool = False,
-        ExclusiveStartKey: dict[str, str] | None = None,
-    ) -> dict[str, Any]:
-        del ConsistentRead
-        # Extract PK equality value from boto3 Key condition expression
-        pk_value = KeyConditionExpression._values[1]
-        matching = [
-            _copy_dynamo_types(item)
-            for (pk, _sk), item in sorted(self.items.items(), key=lambda pair: pair[0][1])
-            if pk == pk_value
-        ]
-        start_index = 0
-        if ExclusiveStartKey is not None:
-            for idx, item in enumerate(matching):
-                if (item["PK"], item["SK"]) == (ExclusiveStartKey["PK"], ExclusiveStartKey["SK"]):
-                    start_index = idx + 1
-                    break
-
-        page = matching[start_index : start_index + self.page_size]
-        response: dict[str, Any] = {"Items": page, "Count": len(page)}
-        if start_index + self.page_size < len(matching):
-            last = page[-1]
-            response["LastEvaluatedKey"] = {"PK": last["PK"], "SK": last["SK"]}
-        return response
-
-
-def _copy_dynamo_types(value: Any) -> Any:
-    if isinstance(value, dict):
-        return {k: _copy_dynamo_types(v) for k, v in value.items()}
-    if isinstance(value, list):
-        return [_copy_dynamo_types(v) for v in value]
-    if isinstance(value, Decimal):
-        return Decimal(str(value))
-    return value
+        return super().put_item(Item=Item)
 
 
 def test_repo_resolves_table_name_and_uses_boto3_resource(monkeypatch: pytest.MonkeyPatch) -> None:
