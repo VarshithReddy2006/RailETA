@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState, type FormEvent } from 'react';
 import { AlertCircle, ArrowRight, Clock, Loader2, ShieldCheck, Train } from 'lucide-react';
+import { apiClient } from '../api/client';
 import { StationPicker } from '../components/common/StationPicker';
 import {
   findTrainsForCorridor,
@@ -9,18 +10,20 @@ import {
 import type { JourneyPlanRequest, ScenarioInput } from '../types/api';
 
 interface SetupPageProps {
-  activeScenario: ScenarioInput;
+  activeScenario?: ScenarioInput;
   onSubmit: (payload: JourneyPlanRequest) => Promise<void>;
   isLoading: boolean;
   errorMessage: string | null;
 }
 
+const LIVE_BACKEND_TRAINS = new Set(['12728', 'DEMO-101', '12302', '12740', '12734', '12759']);
+
 const POPULAR_ROUTES = [
-  { label: 'HYB → TPTY (Tirupati)', from: 'HYB', to: 'TPTY', train: '12734' },
-  { label: 'HYB → VSG (Goa)', from: 'HYB', to: 'VSG', train: '17603-Slip2' },
-  { label: 'HYB → VSKP', from: 'HYB', to: 'VSKP', train: '12728' },
-  { label: 'NDLS → HWH', from: 'NDLS', to: 'HWH', train: '12302' },
-  { label: 'MAS → HYB', from: 'MAS', to: 'HYB', train: '12759' },
+  { label: 'HYB → VSKP (12728)', from: 'HYB', to: 'VSKP', train: '12728', liveSupported: true },
+  { label: 'SC → TPTY (Tirupati)', from: 'SC', to: 'TPTY', train: '12734', liveSupported: true },
+  { label: 'NDLS → HWH (12302)', from: 'NDLS', to: 'HWH', train: '12302', liveSupported: true },
+  { label: 'MAS → HYB (12759)', from: 'MAS', to: 'HYB', train: '12759', liveSupported: true },
+  { label: 'HYB → VSG (Goa · Demo)', from: 'KCG', to: 'VSG', train: '17603-Slip2', liveSupported: false },
 ];
 
 export function SetupPage({ activeScenario, onSubmit, isLoading, errorMessage }: SetupPageProps) {
@@ -93,6 +96,20 @@ export function SetupPage({ activeScenario, onSubmit, isLoading, errorMessage }:
       return;
     }
 
+    // If user chose a train operating from a sister city terminal (e.g. SC instead of HYB),
+    // submit that train's actual boarding & destination station codes so the backend route matches.
+    const matchedTrain = corridorTrains.find(
+      (m) => m.train.num.toUpperCase() === cleanTrain.toUpperCase()
+    );
+    const resolvedOrigin =
+      matchedTrain && dataset
+        ? dataset.stations[matchedTrain.train.stops[matchedTrain.fromStopIdx][0]]?.c ?? cleanOrigin
+        : cleanOrigin;
+    const resolvedDest =
+      matchedTrain && dataset
+        ? dataset.stations[matchedTrain.train.stops[matchedTrain.toStopIdx][0]]?.c ?? cleanDest
+        : cleanDest;
+
     let connectionPayload: JourneyPlanRequest['connection'];
     if (hasConnection) {
       const parsedMin = Number(minTransferMinutes);
@@ -106,11 +123,8 @@ export function SetupPage({ activeScenario, onSubmit, isLoading, errorMessage }:
       }
 
       // If connecting departure is earlier than origin departure (overnight arrival next day), adjust date +1
-      const matched = corridorTrains.find(
-        (m) => m.train.num.toUpperCase() === cleanTrain.toUpperCase()
-      );
-      const firstStop = matched ? matched.train.stops[matched.fromStopIdx] : null;
-      const lastStop = matched ? matched.train.stops[matched.toStopIdx] : null;
+      const firstStop = matchedTrain ? matchedTrain.train.stops[matchedTrain.fromStopIdx] : null;
+      const lastStop = matchedTrain ? matchedTrain.train.stops[matchedTrain.toStopIdx] : null;
       const arrDayOffset =
         firstStop && lastStop ? Math.max(0, lastStop[3] - firstStop[3]) : 0;
 
@@ -129,11 +143,11 @@ export function SetupPage({ activeScenario, onSubmit, isLoading, errorMessage }:
 
     await onSubmit({
       train_id: cleanTrain,
-      origin_station: cleanOrigin,
-      destination_station: cleanDest,
+      origin_station: resolvedOrigin,
+      destination_station: resolvedDest,
       journey_date: journeyDate,
       connection: connectionPayload,
-      scenario: activeScenario,
+      ...(activeScenario ? { scenario: activeScenario } : { apply_corridor_weather: true }),
     });
   };
 
@@ -156,7 +170,7 @@ export function SetupPage({ activeScenario, onSubmit, isLoading, errorMessage }:
       {/* Quick Sample India Corridors */}
       <div className="flex flex-wrap items-center justify-center gap-2 mb-5">
         <span className="text-xs text-slate-500">Try a route:</span>
-        {POPULAR_ROUTES.map((r) => (
+        {POPULAR_ROUTES.filter((r) => apiClient.isMockMode || r.liveSupported).map((r) => (
           <button
             key={r.label}
             type="button"
@@ -249,11 +263,18 @@ export function SetupPage({ activeScenario, onSubmit, isLoading, errorMessage }:
               {corridorTrains.map(({ train, fromStopIdx, toStopIdx }) => {
                 const startCode = dataset?.stations[train.stops[fromStopIdx][0]]?.c ?? origin;
                 const endCode = dataset?.stations[train.stops[toStopIdx][0]]?.c ?? destination;
+                const isLiveSupported = LIVE_BACKEND_TRAINS.has(train.num.toUpperCase());
                 return (
                   <button
                     key={train.num}
                     type="button"
-                    onClick={() => setTrainId(train.num)}
+                    onClick={() => {
+                      setTrainId(train.num);
+                      if (!apiClient.isMockMode) {
+                        setOrigin(startCode);
+                        setDestination(endCode);
+                      }
+                    }}
                     className={`px-2.5 py-1 rounded-lg text-[11px] font-medium border transition-colors cursor-pointer ${
                       trainId.trim().toUpperCase() === train.num.toUpperCase()
                         ? 'bg-slate-900 text-white border-slate-900'
@@ -261,6 +282,7 @@ export function SetupPage({ activeScenario, onSubmit, isLoading, errorMessage }:
                     }`}
                   >
                     {train.num} · {train.name} ({startCode}→{endCode})
+                    {!apiClient.isMockMode && isLiveSupported ? ' · AWS Live' : ''}
                   </button>
                 );
               })}

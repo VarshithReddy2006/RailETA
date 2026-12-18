@@ -1,5 +1,15 @@
 """Frozen Phase 0 (D2) Pydantic contract exports."""
 
+from .admin import (
+    AdminFleetResponse,
+    AdminFleetSummary,
+    AdminWeatherConfig,
+    AdminWeatherUpdateRequest,
+    FleetStopInput,
+    FleetTrainCreateRequest,
+    FleetTrainStatus,
+    PaceStatus,
+)
 from .alerts import AlertSubscriptionRequest, AlertSubscriptionResponse
 from .common import ErrorDetail, ErrorEnvelope, FrozenSchemaModel, HealthResponse, UtcDatetime
 from .enums import (
@@ -33,7 +43,15 @@ from .update import (
 )
 
 __all__ = [
+    "AdminFleetResponse",
+    "AdminFleetSummary",
+    "AdminWeatherConfig",
+    "AdminWeatherUpdateRequest",
     "AlertChannel",
+    "FleetStopInput",
+    "FleetTrainCreateRequest",
+    "FleetTrainStatus",
+    "PaceStatus",
     "AlertStatus",
     "AlertSubscriptionRequest",
     "AlertSubscriptionResponse",

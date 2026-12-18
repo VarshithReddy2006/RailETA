@@ -1,5 +1,6 @@
 import { useState, type FormEvent } from 'react';
 import { Bell, CheckCircle2, Loader2 } from 'lucide-react';
+import { ApiClientError } from '../../api/client';
 import type { AlertSubscriptionRequest, AlertSubscriptionResponse } from '../../types/api';
 
 interface AlertSubscriptionCardProps {
@@ -30,7 +31,11 @@ export function AlertSubscriptionCard({ onSubscribe }: AlertSubscriptionCardProp
       });
       setSubscription(res);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to subscribe to alerts.');
+      if (err instanceof ApiClientError && err.status === 404) {
+        setError('AWS SNS alert endpoint is not enabled on this backend build yet.');
+      } else {
+        setError(err instanceof Error ? err.message : 'Failed to subscribe to alerts.');
+      }
     } finally {
       setIsSubmitting(false);
     }

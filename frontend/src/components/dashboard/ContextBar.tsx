@@ -29,14 +29,22 @@ export function ContextBar({ data }: ContextBarProps) {
             {data.train_id} · {data.origin_station} → {data.destination_station}
           </h1>
           <ProvenanceBadge sourceType={data.source.type} freshness={data.source.freshness} />
+          {data.scenario_source === 'ADMIN_BROADCAST' && (
+            <span className="inline-flex items-center gap-1 rounded-full bg-amber-50 px-2.5 py-0.5 text-[11px] font-semibold text-amber-800 border border-amber-200">
+              Admin Corridor Weather Broadcast
+            </span>
+          )}
         </div>
         <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-slate-500">
           <span>Journey Date: {data.journey_date}</span>
+          {data.source.observed_at && (
+            <span className="inline-flex items-center gap-1">
+              <Clock className="h-3.5 w-3.5 text-slate-400" />
+              Observed: <strong className="text-slate-700">{formatLocalDateTime(data.source.observed_at)}</strong>
+            </span>
+          )}
           <span className="inline-flex items-center gap-1">
-            <Clock className="h-3.5 w-3.5 text-slate-400" />
-            Observed: <strong className="text-slate-700">{formatLocalDateTime(data.source.observed_at)}</strong>
-          </span>
-          <span>
+            {!data.source.observed_at && <Clock className="h-3.5 w-3.5 text-slate-400" />}
             Retrieved: <strong className="text-slate-700">{formatLocalDateTime(data.source.retrieved_at)}</strong>
           </span>
           <span>Source: {data.source.name}</span>

@@ -1,8 +1,12 @@
 import { mockApi } from '../mocks/apiMock';
 import type {
+  AdminFleetResponse,
+  AdminWeatherConfig,
+  AdminWeatherUpdateRequest,
   AlertSubscriptionRequest,
   AlertSubscriptionResponse,
   ErrorEnvelope,
+  FleetTrainCreateRequest,
   HealthResponse,
   JourneyPlanRequest,
   JourneyPlanResponse,
@@ -10,7 +14,46 @@ import type {
 } from '../types/api';
 
 const USE_MOCK = import.meta.env.VITE_USE_MOCK !== 'false';
+const ENABLE_ADMIN_FLAG = import.meta.env.VITE_ENABLE_ADMIN === 'true';
+const ADMIN_KEY_STORAGE = 'raileta_admin_key';
 const API_BASE_URL = (import.meta.env.VITE_API_BASE_URL as string | undefined)?.replace(/\/+$/, '') ?? '';
+
+export function getStoredAdminKey(): string {
+  try {
+    return window.sessionStorage.getItem(ADMIN_KEY_STORAGE)?.trim() ?? '';
+  } catch {
+    return '';
+  }
+}
+
+export function setStoredAdminKey(key: string): void {
+  try {
+    const clean = key.trim();
+    if (clean) {
+      window.sessionStorage.setItem(ADMIN_KEY_STORAGE, clean);
+    } else {
+      window.sessionStorage.removeItem(ADMIN_KEY_STORAGE);
+    }
+  } catch {
+    // Ignore storage restrictions
+  }
+}
+
+export function clearStoredAdminKey(): void {
+  try {
+    window.sessionStorage.removeItem(ADMIN_KEY_STORAGE);
+  } catch {
+    // Ignore storage restrictions
+  }
+}
+
+export function isAdminSwitcherVisible(): boolean {
+  return ENABLE_ADMIN_FLAG || getStoredAdminKey().length > 0;
+}
+
+export function hasAdminAccessConfigured(): boolean {
+  return ENABLE_ADMIN_FLAG || getStoredAdminKey().length > 0;
+}
 
 export class ApiClientError extends Error {
   readonly code: string;
@@ -29,12 +72,14 @@ async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
     throw new ApiClientError('VITE_API_BASE_URL is not configured.', 'MISSING_CONFIG', 500);
   }
 
+  const adminKey = path.startsWith('/v1/admin') ? getStoredAdminKey() : '';
   const res = await fetch(`${API_BASE_URL}${path}`, {
+    ...init,
     headers: {
       'Content-Type': 'application/json',
+      ...(adminKey ? { 'X-Admin-Key': adminKey } : {}),
       ...(init?.headers ?? {}),
     },
-    ...init,
   });
 
   if (!res.ok) {
@@ -55,6 +100,7 @@ async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
 
 export const apiClient = {
   isMockMode: USE_MOCK,
+  isAdminFlagEnabled: ENABLE_ADMIN_FLAG,
 
   async health(): Promise<HealthResponse> {
     if (USE_MOCK) return mockApi.health();
@@ -62,10 +108,17 @@ export const apiClient = {
   },
 
   async planJourney(payload: JourneyPlanRequest): Promise<JourneyPlanResponse> {
-    if (USE_MOCK) return mockApi.planJourney(payload);
+    const requestPayload: JourneyPlanRequest =
+      payload.scenario !== undefined
+        ? payload
+        : {
+            ...payload,
+            apply_corridor_weather: payload.apply_corridor_weather ?? true,
+          };
+    if (USE_MOCK) return mockApi.planJourney(requestPayload);
     return requestJson<JourneyPlanResponse>('/v1/journeys/plan', {
       method: 'POST',
-      body: JSON.stringify(payload),
+      body: JSON.stringify(requestPayload),
     });
   },
 
@@ -96,6 +149,40 @@ export const apiClient = {
         method: 'POST',
         body: JSON.stringify(payload),
       }
+    );
+  },
+
+  async getAdminFleet(): Promise<AdminFleetResponse> {
+    if (USE_MOCK) return mockApi.getAdminFleet();
+    return requestJson<AdminFleetResponse>('/v1/admin/fleet');
+  },
+
+  async getAdminWeather(): Promise<AdminWeatherConfig> {
+    if (USE_MOCK) return mockApi.getAdminWeather();
+    return requestJson<AdminWeatherConfig>('/v1/admin/weather');
+  },
+
+  async updateAdminWeather(payload: AdminWeatherUpdateRequest): Promise<AdminFleetResponse> {
+    if (USE_MOCK) return mockApi.updateAdminWeather(payload);
+    return requestJson<AdminFleetResponse>('/v1/admin/weather', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  async addCustomFleetTrain(payload: FleetTrainCreateRequest): Promise<AdminFleetResponse> {
+    if (USE_MOCK) return mockApi.addCustomFleetTrain(payload);
+    return requestJson<AdminFleetResponse>('/v1/admin/fleet/trains', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  async deleteCustomFleetTrain(trainId: string): Promise<AdminFleetResponse> {
+    if (USE_MOCK) return mockApi.deleteCustomFleetTrain(trainId);
+    return requestJson<AdminFleetResponse>(
+      `/v1/admin/fleet/trains/${encodeURIComponent(trainId)}`,
+      { method: 'DELETE' }
     );
   },
 };
