@@ -209,6 +209,10 @@ Resources:
       DefaultRouteSettings:
         ThrottlingBurstLimit: 50
         ThrottlingRateLimit: 25
+      RouteSettings:
+        "ANY /v1/admin/{proxy+}":
+          ThrottlingBurstLimit: 10
+          ThrottlingRateLimit: 5
       AccessLogSettings:
         DestinationArn: !GetAtt HttpApiAccessLogGroup.Arn
         Format: '{"requestId":"$context.requestId","routeKey":"$context.routeKey","status":"$context.status","integrationLatency":"$context.integrationLatency"}'
@@ -252,6 +256,13 @@ Resources:
             ApiId: !Ref HttpApi
             Method: ANY
             Path: /
+            PayloadFormatVersion: "2.0"
+        AdminProxyAny:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Method: ANY
+            Path: /v1/admin/{proxy+}
             PayloadFormatVersion: "2.0"
         ProxyAny:
           Type: HttpApi

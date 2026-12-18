@@ -138,15 +138,15 @@ _DEFAULT_WEATHER_UPDATED_AT = datetime(2026, 12, 18, 0, 0, tzinfo=timezone.utc)
 
 
 def default_weather_config() -> AdminWeatherConfig:
-    """Return initial default corridor weather when DynamoDB has no saved override."""
+    """Return neutral baseline weather when DynamoDB has no saved override."""
     return AdminWeatherConfig(
-        preset_id=ScenarioPresetId.SEVERE_FOG,
-        initial_delay_minutes=35,
-        disruption_factor=1.5,
+        preset_id=ScenarioPresetId.CLEAR,
+        initial_delay_minutes=0,
+        disruption_factor=1.0,
         simulate_stale=False,
-        weather_summary="Dense Fog · 14°C · 0.6 km vis",
-        visibility_km=0.6,
-        temperature_c=14.0,
+        weather_summary="Clear Sky · 26°C · 10.0 km vis",
+        visibility_km=10.0,
+        temperature_c=26.0,
         updated_at=_DEFAULT_WEATHER_UPDATED_AT,
     )
 
@@ -180,19 +180,25 @@ def build_weather_config(req: AdminWeatherUpdateRequest) -> AdminWeatherConfig:
     )
 
 
-def get_active_weather(repo: JourneyRepository) -> AdminWeatherConfig:
-    """Load persisted corridor weather from DynamoDB or fall back safely on invalid records."""
+def get_active_weather_with_source(repo: JourneyRepository) -> tuple[AdminWeatherConfig, bool]:
+    """Load persisted weather and report whether an Admin broadcast override is active."""
     raw = repo.get_corridor_weather()
     if not raw:
-        return default_weather_config()
+        return default_weather_config(), False
     try:
-        return AdminWeatherConfig.model_validate(raw)
+        return AdminWeatherConfig.model_validate(raw), True
     except ValidationError as exc:
         logger.warning(
             "Invalid corridor weather record in repository; using default weather: %s",
             exc,
         )
-        return default_weather_config()
+        return default_weather_config(), False
+
+
+def get_active_weather(repo: JourneyRepository) -> AdminWeatherConfig:
+    """Load persisted corridor weather from DynamoDB or fall back safely on invalid records."""
+    config, _ = get_active_weather_with_source(repo)
+    return config
 
 
 def _haversine_km(lat1: float, lng1: float, lat2: float, lng2: float) -> float:

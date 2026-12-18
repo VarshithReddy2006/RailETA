@@ -112,6 +112,7 @@ export interface JourneyPlanResponse {
   drivers: ExplanationDriver[];
   method: PredictionMethod;
   model_version: string;
+  scenario_source?: 'DEFAULT' | 'ADMIN_BROADCAST' | 'USER';
   warnings: string[];
 }
 

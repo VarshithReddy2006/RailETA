@@ -81,8 +81,9 @@ async function buildDynamicMockResponse(
   journeyId: string,
   req: JourneyPlanRequest,
   initialDelay: number,
-  presetId: ScenarioPresetId = 'winter_fog',
-  simulateStale = false
+  presetId: ScenarioPresetId = 'clear',
+  simulateStale = false,
+  scenarioSource: 'DEFAULT' | 'ADMIN_BROADCAST' | 'USER' = 'DEFAULT'
 ): Promise<JourneyPlanResponse> {
   const dataset = await loadIndiaRailData();
   const origin = req.origin_station.trim().toUpperCase();
@@ -318,6 +319,7 @@ async function buildDynamicMockResponse(
     ],
     method: 'BASELINE',
     model_version: 'baseline-india-v1.2',
+    scenario_source: scenarioSource,
     warnings,
   };
 
@@ -332,11 +334,17 @@ export const mockApi = {
 
   async planJourney(req: JourneyPlanRequest): Promise<JourneyPlanResponse> {
     const id = `jr_${Math.random().toString(36).slice(2, 8)}`;
-    const corridor = !req.scenario && req.apply_corridor_weather ? loadMockWeather() : null;
+    const hasSaved = hasSavedMockWeather();
+    const corridor = !req.scenario && req.apply_corridor_weather && hasSaved ? loadMockWeather() : null;
     const delay = req.scenario?.initial_delay_minutes ?? corridor?.initial_delay_minutes ?? 0;
     const preset = req.scenario?.preset_id ?? corridor?.preset_id ?? 'clear';
     const stale = req.scenario?.simulate_stale ?? corridor?.simulate_stale ?? false;
-    return buildDynamicMockResponse(id, req, delay, preset, stale);
+    const scenarioSource = req.scenario
+      ? 'USER'
+      : corridor
+        ? 'ADMIN_BROADCAST'
+        : 'DEFAULT';
+    return buildDynamicMockResponse(id, req, delay, preset, stale, scenarioSource);
   },
 
   async getJourney(journeyId: string): Promise<JourneyPlanResponse> {
@@ -389,7 +397,8 @@ export const mockApi = {
       baseReq,
       req.delay_minutes,
       req.preset_id ?? 'winter_fog',
-      req.simulate_stale ?? false
+      req.simulate_stale ?? false,
+      'USER'
     );
   },
 
@@ -488,15 +497,23 @@ const WEATHER_PRESET_META: Record<
 };
 
 const DEFAULT_MOCK_WEATHER: AdminWeatherConfig = {
-  preset_id: 'severe_fog',
-  initial_delay_minutes: 35,
-  disruption_factor: 1.5,
+  preset_id: 'clear',
+  initial_delay_minutes: 0,
+  disruption_factor: 1.0,
   simulate_stale: false,
-  weather_summary: 'Dense Fog · 14°C · 0.6 km vis',
-  visibility_km: 0.6,
-  temperature_c: 14,
+  weather_summary: 'Clear Sky · 26°C · 10.0 km vis',
+  visibility_km: 10.0,
+  temperature_c: 26,
   updated_at: new Date().toISOString(),
 };
+
+function hasSavedMockWeather(): boolean {
+  try {
+    return Boolean(sessionStorage.getItem('raileta_admin_weather'));
+  } catch {
+    return false;
+  }
+}
 
 function loadMockWeather(): AdminWeatherConfig {
   try {

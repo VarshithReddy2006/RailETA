@@ -43,7 +43,11 @@ def test_default_fleet_builds_all_fixture_trains_with_ordered_etas() -> None:
     validated = AdminFleetResponse.model_validate(fleet.model_dump(mode="json"))
 
     assert validated.summary.total_trains >= 5
-    assert validated.weather.preset_id == ScenarioPresetId.SEVERE_FOG
+    assert validated.weather.preset_id == ScenarioPresetId.CLEAR
+    assert validated.weather.initial_delay_minutes == 0
+    assert validated.weather.disruption_factor == 1.0
+    assert validated.weather.visibility_km == 10.0
+    assert validated.weather.temperature_c == 26.0
     assert any(t.train_id == "12302" for t in validated.trains)
     for train in validated.trains:
         assert train.eta_p10 <= train.eta_p50 <= train.eta_p90
@@ -347,7 +351,7 @@ def test_corrupted_weather_record_does_not_500_and_logs_warning(
 
     with caplog.at_level(logging.WARNING, logger="raileta.fleet"):
         cfg = get_active_weather(repo)
-    assert cfg.preset_id == ScenarioPresetId.SEVERE_FOG
+    assert cfg.preset_id == ScenarioPresetId.CLEAR
     assert any("Invalid corridor weather record" in rec.message for rec in caplog.records)
 
     client = TestClient(app)
@@ -364,6 +368,7 @@ def test_corrupted_weather_record_does_not_500_and_logs_warning(
         },
     )
     assert res.status_code == 200
+    assert JourneyPlanResponse.model_validate(res.json()).scenario_source == "DEFAULT"
 
 
 def test_custom_train_conflict_and_delete_status_codes() -> None:
@@ -635,7 +640,9 @@ def test_passenger_weather_opt_in_and_explicit_scenario_priority() -> None:
         },
     )
     assert without_flag.status_code == 200
-    assert JourneyPlanResponse.model_validate(without_flag.json()).drivers[0].impact_label == "+0 min"
+    without_parsed = JourneyPlanResponse.model_validate(without_flag.json())
+    assert without_parsed.drivers[0].impact_label == "+0 min"
+    assert without_parsed.scenario_source == "DEFAULT"
 
     # With apply_corridor_weather=True and no scenario -> uses persisted Admin weather (+50 min)
     with_flag = client.post(
@@ -649,7 +656,9 @@ def test_passenger_weather_opt_in_and_explicit_scenario_priority() -> None:
         },
     )
     assert with_flag.status_code == 200
-    assert JourneyPlanResponse.model_validate(with_flag.json()).drivers[0].impact_label == "+50 min"
+    with_parsed = JourneyPlanResponse.model_validate(with_flag.json())
+    assert with_parsed.drivers[0].impact_label == "+50 min"
+    assert with_parsed.scenario_source == "ADMIN_BROADCAST"
 
     # Explicit scenario takes priority even if apply_corridor_weather=True
     explicit = client.post(
@@ -664,7 +673,34 @@ def test_passenger_weather_opt_in_and_explicit_scenario_priority() -> None:
         },
     )
     assert explicit.status_code == 200
-    assert JourneyPlanResponse.model_validate(explicit.json()).drivers[0].impact_label == "+12 min"
+    explicit_parsed = JourneyPlanResponse.model_validate(explicit.json())
+    assert explicit_parsed.drivers[0].impact_label == "+12 min"
+    assert explicit_parsed.scenario_source == "USER"
+
+
+def test_no_saved_weather_with_apply_flag_matches_default_and_sets_scenario_source() -> None:
+    from fastapi.testclient import TestClient
+
+    from app.main import app
+
+    client = TestClient(app)
+    base_payload = {
+        "train_id": "12728",
+        "origin_station": "HYB",
+        "destination_station": "VSKP",
+        "journey_date": "2026-12-18",
+    }
+    res_without = client.post("/v1/journeys/plan", json=base_payload)
+    res_with = client.post("/v1/journeys/plan", json={**base_payload, "apply_corridor_weather": True})
+    assert res_without.status_code == 200
+    assert res_with.status_code == 200
+
+    p_without = JourneyPlanResponse.model_validate(res_without.json())
+    p_with = JourneyPlanResponse.model_validate(res_with.json())
+    assert p_without.scenario_source == "DEFAULT"
+    assert p_with.scenario_source == "DEFAULT"
+    assert p_with.arrival == p_without.arrival
+    assert p_with.drivers[0].impact_label == p_without.drivers[0].impact_label == "+0 min"
 
 
 def test_repeated_delete_uses_atomic_condition_and_returns_404_on_second_call(
@@ -741,16 +777,21 @@ def test_admin_audit_log_and_per_ip_rate_limit(
     line = audit_lines[0]
     assert "request_id=req-audit-check" in line
     assert "route=/v1/admin/weather" in line
-    assert "key_hash=" in line
+    assert "auth_outcome=authenticated" in line
+    assert "key_hash" not in line
     assert secret not in line
 
-    # 5 invalid attempts -> 403, then 6th triggers per-IP 429 rate limit
+    # 5 invalid attempts -> 403, 6th invalid attempt triggers per-IP 429 rate limit
     for _ in range(5):
         resp = client.get("/v1/admin/fleet", headers={"X-Admin-Key": "bad-key"})
         assert resp.status_code == 403
 
-    limited = client.get("/v1/admin/fleet", headers={"X-Admin-Key": secret})
+    limited = client.get("/v1/admin/fleet", headers={"X-Admin-Key": "bad-key"})
     assert limited.status_code == 429
     assert limited.json()["error"]["code"] == "ADMIN_RATE_LIMITED"
+
+    # A valid key must STILL succeed even while the IP is over the failed-attempt limit
+    valid_after_failures = client.get("/v1/admin/fleet", headers={"X-Admin-Key": secret})
+    assert valid_after_failures.status_code == 200
 
 

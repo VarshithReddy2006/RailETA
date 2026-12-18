@@ -142,8 +142,8 @@ export function AdminControlCenter({
 
   // Weather & Corridor Broadcast form state
   const hasInitializedFormRef = useRef(false);
-  const [presetId, setPresetId] = useState<ScenarioPresetId>('severe_fog');
-  const [delayMinutes, setDelayMinutes] = useState(35);
+  const [presetId, setPresetId] = useState<ScenarioPresetId>('clear');
+  const [delayMinutes, setDelayMinutes] = useState(0);
   const [customSummary, setCustomSummary] = useState<string | undefined>(undefined);
   const [customVisibility, setCustomVisibility] = useState<number | undefined>(undefined);
   const [customTemp, setCustomTemp] = useState<number | undefined>(undefined);

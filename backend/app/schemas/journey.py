@@ -153,4 +153,5 @@ class JourneyPlanResponse(FrozenSchemaModel):
     drivers: list[ExplanationDriver] = Field(default_factory=list)
     method: PredictionMethod
     model_version: str = Field(..., min_length=1, max_length=64)
+    scenario_source: Literal["DEFAULT", "ADMIN_BROADCAST", "USER"] = "DEFAULT"
     warnings: list[str] = Field(default_factory=list)

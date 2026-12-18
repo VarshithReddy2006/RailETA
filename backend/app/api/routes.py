@@ -6,7 +6,7 @@ from datetime import date, datetime, timezone
 import logging
 import math
 import os
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 import importlib.util
 import uuid
 
@@ -44,7 +44,7 @@ from app.services import (
     propagate_route,
 )
 from app.services.data_provider import TimestampOrderError, load_sample_updates
-from app.services.fleet_service import get_active_weather, resolve_custom_fleet_route
+from app.services.fleet_service import get_active_weather_with_source, resolve_custom_fleet_route
 
 router = APIRouter()
 logger = logging.getLogger("raileta")
@@ -207,6 +207,7 @@ def _build_plan_response(
     initial_delay_minutes: int | None,
     disruption_factor: float | None,
     simulate_stale: bool,
+    scenario_source: Literal["DEFAULT", "ADMIN_BROADCAST", "USER"] = "DEFAULT",
     repo: JourneyRepository | None = None,
 ) -> tuple[JourneyPlanResponse, bool]:
     is_custom_route = False
@@ -335,6 +336,7 @@ def _build_plan_response(
         drivers=drivers,
         method=propagation.method,
         model_version=propagation.model_version,
+        scenario_source=scenario_source,
         warnings=_dedupe(warnings),
     )
     return response, is_simulated
@@ -351,19 +353,24 @@ def plan_journey(
 
     if scenario is None:
         if body.apply_corridor_weather:
-            active_weather = get_active_weather(repo)
+            active_weather, has_admin_broadcast = get_active_weather_with_source(repo)
             scenario_mode = "SIMULATED"
             preset_id = active_weather.preset_id
             delay_arg = active_weather.initial_delay_minutes
             disruption_arg = active_weather.disruption_factor
             simulate_stale = active_weather.simulate_stale
+            scenario_source: Literal["DEFAULT", "ADMIN_BROADCAST", "USER"] = (
+                "ADMIN_BROADCAST" if has_admin_broadcast else "DEFAULT"
+            )
         else:
             scenario_mode = "SIMULATED"
             preset_id = None
             delay_arg = 0
             disruption_arg = 1.0
             simulate_stale = False
+            scenario_source = "DEFAULT"
     else:
+        scenario_source = "USER"
         scenario_mode = scenario.mode
         preset_id = scenario.preset_id
         delay_arg = (
@@ -391,6 +398,7 @@ def plan_journey(
             initial_delay_minutes=delay_arg,
             disruption_factor=disruption_arg,
             simulate_stale=simulate_stale,
+            scenario_source=scenario_source,
             repo=repo,
         )
     except RouteNotFoundError as exc:
@@ -487,6 +495,7 @@ def simulate_journey(
             initial_delay_minutes=body.delay_minutes,
             disruption_factor=body.disruption_factor,
             simulate_stale=body.simulate_stale,
+            scenario_source="USER",
             repo=repo,
         )
     except RouteNotFoundError as exc:
