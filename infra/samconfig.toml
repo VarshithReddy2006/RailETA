@@ -1,0 +1,25 @@
+version = 0.1
+
+[default.global.parameters]
+stack_name = "raileta"
+region = "ap-southeast-2"
+
+[default.validate.parameters]
+lint = true
+template_file = "template.yaml"
+
+[default.build.parameters]
+template_file = "template.yaml"
+cached = true
+parallel = true
+
+[default.deploy.parameters]
+template_file = "template.yaml"
+stack_name = "raileta"
+region = "ap-southeast-2"
+resolve_s3 = true
+s3_prefix = "raileta"
+confirm_changeset = true
+capabilities = "CAPABILITY_IAM"
+fail_on_empty_changeset = true
+parameter_overrides = "AllowedOrigin=http://localhost:5173"
