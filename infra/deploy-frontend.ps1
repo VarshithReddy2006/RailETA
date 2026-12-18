@@ -49,9 +49,10 @@ if (-not (Get-Command npm -ErrorAction SilentlyContinue)) {
 }
 
 Write-Host "Checking AWS identity in $Region."
-Invoke-Checked -File "aws" -CommandArgs @(
-    "sts", "get-caller-identity", "--output", "json", "--region", $Region
-)
+& aws sts get-caller-identity --query Account --output text --region $Region | Out-Null
+if ($LASTEXITCODE -ne 0) {
+    throw "AWS credentials are not valid for $Region."
+}
 
 Push-Location $Frontend
 try {
@@ -71,12 +72,9 @@ if (-not (Test-Path -LiteralPath $IndexHtml)) {
 
 $zipPath = Join-Path $env:TEMP "raileta-frontend-dist.zip"
 Remove-Item $zipPath -Force -ErrorAction SilentlyContinue
-Push-Location $Dist
-try {
-    Compress-Archive -Path * -DestinationPath $zipPath -Force
-} finally {
-    Pop-Location
-}
+# bsdtar writes forward-slash zip entries. Windows PowerShell 5.1 Compress-Archive
+# writes backslashes, which break nested paths such as assets/ on Amplify.
+Invoke-Checked -File "tar" -CommandArgs @("-a", "-c", "-f", $zipPath, "-C", $Dist, ".")
 
 try {
     $dep = Get-AwsJson -CommandArgs @(
@@ -138,6 +136,15 @@ $SiteUrl = "https://$BranchName.$($app.app.defaultDomain)"
 $response = Invoke-WebRequest -Uri $SiteUrl -UseBasicParsing -TimeoutSec 30
 if ($response.StatusCode -ne 200 -or $response.Content -notmatch "RailETA") {
     throw "SiteUrl $SiteUrl returned $($response.StatusCode) without RailETA."
+}
+
+$assetMatch = [regex]::Match($response.Content, '(?:src|href)="(/assets/[^"]+)"')
+if ($assetMatch.Success) {
+    $assetUrl = "$SiteUrl$($assetMatch.Groups[1].Value)"
+    $asset = Invoke-WebRequest -Uri $assetUrl -UseBasicParsing -TimeoutSec 30
+    if ($asset.StatusCode -ne 200 -or $asset.Headers["Content-Type"] -match "text/html") {
+        throw "Asset $assetUrl was not served as a static file (zip paths may be wrong)."
+    }
 }
 
 Write-Host "SiteUrl: $SiteUrl"

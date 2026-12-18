@@ -6,6 +6,7 @@ Lambda handler for the SAM template: ``app.main.handler``.
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import re
@@ -24,7 +25,7 @@ from app.schemas import HealthResponse
 
 logger = logging.getLogger("raileta")
 
-_ORIGIN_RE = re.compile(r"^https?://[A-Za-z0-9._:-]+$")
+_ORIGIN_RE = re.compile(r"^https?://[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?(?::[0-9]{1,5})?$")
 _REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
 _VERSION_RE = re.compile(r"^[A-Za-z0-9._-]{1,32}$")
 _DEFAULT_ORIGIN = "http://localhost:5173"
@@ -94,6 +95,18 @@ def _request_id_from_scope(scope: dict) -> str:
     return str(uuid.uuid4())
 
 
+def _apigw_request_id(scope: dict) -> str:
+    """API Gateway request id (Mangum puts the event in ``scope['aws.event']``)."""
+    event = scope.get("aws.event")
+    if isinstance(event, dict):
+        context = event.get("requestContext")
+        if isinstance(context, dict):
+            value = context.get("requestId")
+            if isinstance(value, str) and value:
+                return _safe_token(value, 128)
+    return "-"
+
+
 class RequestContextMiddleware:
     """Assign a correlation id and log method, path, status, and latency.
 
@@ -116,11 +129,13 @@ class RequestContextMiddleware:
         state.request_id = request_id
 
         status_code = 500
+        response_started = False
         start = time.perf_counter()
 
         async def send_wrapper(message):
-            nonlocal status_code
+            nonlocal status_code, response_started
             if message["type"] == "http.response.start":
+                response_started = True
                 status_code = int(message["status"])
                 headers = list(message.get("headers") or [])
                 headers.append((_REQUEST_ID_HEADER, request_id.encode("ascii")))
@@ -129,11 +144,38 @@ class RequestContextMiddleware:
 
         try:
             await self.app(scope, receive, send_wrapper)
+        except Exception:
+            # Starlette's error middleware sits outside this one, so answer here
+            # to keep X-Request-ID on 500 responses.
+            logger.exception("request_id=%s unhandled exception", request_id)
+            if response_started:
+                raise
+            body = json.dumps(
+                {
+                    "error": {
+                        "code": "INTERNAL_ERROR",
+                        "message": "Internal server error.",
+                        "request_id": request_id,
+                    }
+                }
+            ).encode("utf-8")
+            await send_wrapper(
+                {
+                    "type": "http.response.start",
+                    "status": 500,
+                    "headers": [
+                        (b"content-type", b"application/json"),
+                        (b"content-length", str(len(body)).encode("ascii")),
+                    ],
+                }
+            )
+            await send({"type": "http.response.body", "body": body})
         finally:
             duration_ms = (time.perf_counter() - start) * 1000
             logger.info(
-                "request_id=%s method=%s path=%s status=%s duration_ms=%.1f",
+                "request_id=%s apigw_request_id=%s method=%s path=%s status=%s duration_ms=%.1f",
                 request_id,
+                _apigw_request_id(scope),
                 _safe_token(str(scope.get("method", ""))),
                 _safe_token(str(scope.get("path", ""))),
                 status_code,

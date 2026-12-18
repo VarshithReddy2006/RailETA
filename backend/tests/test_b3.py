@@ -162,3 +162,85 @@ def test_mangum_handler_serves_health() -> None:
     assert "supersecretvalue" not in result["body"]
     header_names = {key.lower(): value for key, value in result["headers"].items()}
     assert header_names["x-request-id"]
+
+
+@pytest.mark.parametrize(
+    "value",
+    ["https://main.d2ltip3dgfto05.amplifyapp.com", "http://localhost:5173"],
+)
+def test_allowed_origin_accepts_valid(monkeypatch: pytest.MonkeyPatch, value: str) -> None:
+    monkeypatch.setenv("ALLOWED_ORIGIN", value)
+    assert allowed_origin() == value
+
+
+@pytest.mark.parametrize(
+    "value",
+    ["http://:::", "https://a.com:", "https://a.com/", "https://-a.com", "https://a.com:123456", "*"],
+)
+def test_allowed_origin_rejects_malformed(monkeypatch: pytest.MonkeyPatch, value: str) -> None:
+    monkeypatch.setenv("ALLOWED_ORIGIN", value)
+    with pytest.raises(RuntimeError):
+        allowed_origin()
+
+
+def test_unhandled_exception_returns_500_with_request_id() -> None:
+    from fastapi import FastAPI
+
+    from app.main import RequestContextMiddleware
+
+    boom = FastAPI()
+    boom.add_middleware(RequestContextMiddleware)
+
+    @boom.get("/boom")
+    def _boom() -> None:
+        raise ValueError("secret detail")
+
+    response = TestClient(boom).get("/boom", headers={"X-Request-ID": "req-500"})
+
+    assert response.status_code == 500
+    assert response.headers["x-request-id"] == "req-500"
+    assert response.json()["error"]["request_id"] == "req-500"
+    assert "secret detail" not in response.text
+
+
+def test_log_includes_apigw_request_id() -> None:
+    messages: list[str] = []
+
+    class Capture(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            messages.append(record.getMessage())
+
+    capture = Capture()
+    logging.getLogger("raileta").addHandler(capture)
+    try:
+        event = {
+            "version": "2.0",
+            "routeKey": "GET /health",
+            "rawPath": "/health",
+            "rawQueryString": "",
+            "headers": {"host": "localhost"},
+            "requestContext": {
+                "accountId": "123456789012",
+                "apiId": "api",
+                "domainName": "localhost",
+                "domainPrefix": "localhost",
+                "http": {
+                    "method": "GET",
+                    "path": "/health",
+                    "protocol": "HTTP/1.1",
+                    "sourceIp": "127.0.0.1",
+                    "userAgent": "test",
+                },
+                "requestId": "apigw-req-42",
+                "routeKey": "GET /health",
+                "stage": "$default",
+                "time": "17/Dec/2026:00:00:00 +0000",
+                "timeEpoch": 1797465600000,
+            },
+            "isBase64Encoded": False,
+        }
+        handler(event, None)
+    finally:
+        logging.getLogger("raileta").removeHandler(capture)
+
+    assert any("apigw_request_id=apigw-req-42" in m for m in messages)
