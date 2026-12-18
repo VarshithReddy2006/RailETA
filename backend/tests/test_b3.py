@@ -10,6 +10,7 @@ from fastapi.testclient import TestClient
 
 from app.contract import contract_paths, load_openapi_examples
 from app.main import allowed_origin, app, handler
+from app.schemas import JourneyPlanResponse
 
 client = TestClient(app)
 _EXAMPLES = load_openapi_examples()
@@ -49,11 +50,16 @@ def test_health_echoes_safe_request_id_and_replaces_unsafe_one() -> None:
     assert "injected" not in echoed
 
 
-def test_plan_returns_frozen_example() -> None:
+def test_plan_returns_valid_contract_payload() -> None:
     response = client.post("/v1/journeys/plan", json=_EXAMPLES["journey_plan_request_at_risk"])
 
     assert response.status_code == 200
-    assert response.json() == _EXAMPLES["journey_plan_response_at_risk"]
+    parsed = JourneyPlanResponse.model_validate(response.json())
+    assert parsed.train_id == "12728"
+    assert parsed.origin_station == "HYB"
+    assert parsed.destination_station == "VSKP"
+    assert parsed.source.type.value == "SIMULATED"
+    assert parsed.arrival.p10 <= parsed.arrival.p50 <= parsed.arrival.p90
 
 
 def test_plan_rejects_invalid_body() -> None:

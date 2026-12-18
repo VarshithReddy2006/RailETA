@@ -1,29 +1,520 @@
-"""Stubbed public routes for Day 1.
-
-``POST /v1/journeys/plan`` validates the frozen request schema and returns the
-frozen example payload. It does not calculate a prediction and does not write
-to DynamoDB.
-"""
+"""Public FastAPI routes for RAILETA (B9: integrated with ML/propagation & domain services)."""
 
 from __future__ import annotations
 
-import copy
+from datetime import date, datetime, timezone
+import logging
+import math
+import os
+from typing import Annotated, Any
+import importlib.util
+import uuid
 
-from fastapi import APIRouter
-from fastapi.responses import JSONResponse
+from fastapi import APIRouter, Depends, HTTPException, Path, Query
+from pydantic import ValidationError
 
-from app.contract import plan_example_response
-from app.schemas import JourneyPlanRequest, JourneyPlanResponse
+from app.db import JourneyRepository
+from app.db.memory_table import InMemoryTable
+from app.schemas import (
+    CanonicalUpdate,
+    ConnectionAssessment,
+    ConnectionInput,
+    ExplanationDriver,
+    JourneyPlanRequest,
+    JourneyPlanResponse,
+    SimulateRequest,
+    SourceProvenance,
+    TrainUpdatesResponse,
+    TransferConfigResponse,
+)
+from app.services import (
+    AlternativesError,
+    ConnectionRiskError,
+    DataProviderError,
+    PropagationError,
+    RecordValidationError,
+    RouteNotFoundError,
+    ScenarioError,
+    apply_scenario,
+    evaluate_connection_risk,
+    get_alternatives,
+    get_route_for_journey,
+    get_station_transfer_config,
+    get_train_updates,
+    propagate_route,
+)
+from app.services.data_provider import TimestampOrderError, load_sample_updates
 
 router = APIRouter()
-_PLAN_RESPONSE = plan_example_response()
+logger = logging.getLogger("raileta")
+
+# Bounded, '#'-free ids. Format stays loose so unknown ids return 404, not 422.
+JourneyId = Annotated[str, Path(pattern=r"^[A-Za-z0-9_-]{1,64}$")]
+
+_SIMULATED_TTL_SECONDS = 86400
+_VALID_PREDICTOR_MODES = frozenset({"BASELINE", "LIGHTGBM"})
+
+
+def predictor_mode() -> str:
+    """Return configured predictor mode (``BASELINE`` or ``LIGHTGBM``)."""
+    raw = os.environ.get("PREDICTOR_MODE", "BASELINE").strip().upper() or "BASELINE"
+    if raw not in _VALID_PREDICTOR_MODES:
+        raise RuntimeError(
+            f"Invalid PREDICTOR_MODE {raw!r}; expected BASELINE or LIGHTGBM."
+        )
+    return raw
+
+
+def validate_runtime_config() -> None:
+    """Fail at cold start, not on every request, when the environment is unusable."""
+    predictor_mode()
+    if os.environ.get("AWS_LAMBDA_FUNCTION_NAME", "").strip() and not (
+        os.environ.get("DYNAMODB_TABLE", "").strip()
+        or os.environ.get("DYNAMODB_TABLE_NAME", "").strip()
+    ):
+        raise RuntimeError("DYNAMODB_TABLE environment variable is required in AWS Lambda.")
+
+
+def _resolve_effective_predictor_mode() -> tuple[str, list[str]]:
+    """Safely fall back to BASELINE if LIGHTGBM is requested without the package."""
+    requested = predictor_mode()
+    if requested == "LIGHTGBM" and importlib.util.find_spec("lightgbm") is None:
+        return "BASELINE", ["LIGHTGBM_UNAVAILABLE_FALLBACK"]
+    return requested, []
+
+
+_LOCAL_FALLBACK_TABLE = InMemoryTable()
+_REPO_CACHE: dict[str, JourneyRepository] = {}
+
+
+def get_journey_repository() -> JourneyRepository:
+    """Resolve DynamoDB repository from env, or local in-memory fallback outside AWS."""
+    table_name = (
+        os.environ.get("DYNAMODB_TABLE", "").strip()
+        or os.environ.get("DYNAMODB_TABLE_NAME", "").strip()
+    )
+    if table_name:
+        repo = _REPO_CACHE.get(table_name)
+        if repo is None:
+            repo = JourneyRepository(table_name=table_name)
+            _REPO_CACHE[table_name] = repo
+        return repo
+
+    if os.environ.get("AWS_LAMBDA_FUNCTION_NAME", "").strip():
+        raise RuntimeError("DYNAMODB_TABLE environment variable is required in AWS Lambda.")
+
+    return JourneyRepository(table=_LOCAL_FALLBACK_TABLE)
+
+
+def _http_error(status_code: int, code: str, message: str) -> HTTPException:
+    return HTTPException(status_code=status_code, detail={"code": code, "message": message})
+
+
+def _dedupe(items: list[str]) -> list[str]:
+    seen: set[str] = set()
+    ordered: list[str] = []
+    for item in items:
+        if item and item not in seen:
+            seen.add(item)
+            ordered.append(item)
+    return ordered
+
+
+def _load_updates_for_route(
+    train_id: str,
+    *,
+    freshness_threshold_minutes: int | None = None,
+) -> TrainUpdatesResponse:
+    try:
+        return get_train_updates(
+            train_id,
+            freshness_threshold_minutes=freshness_threshold_minutes,
+        )
+    except TimestampOrderError:
+        clean_train = train_id.strip().upper()
+        fixture_times = [
+            u.retrieved_at for u in load_sample_updates() if u.train_id == clean_train
+        ]
+        if not fixture_times:
+            raise
+        return get_train_updates(
+            train_id,
+            retrieved_at=max(fixture_times),
+            freshness_threshold_minutes=freshness_threshold_minutes,
+        )
+
+
+def _build_drivers(
+    *,
+    anchor_station: str,
+    anchor_delay_minutes: int,
+    disruption_factor: float,
+    disrupted_section_count: int,
+    provenance: SourceProvenance,
+) -> list[ExplanationDriver]:
+    drivers = [
+        ExplanationDriver(
+            factor="Initial Delay Anchor",
+            impact_label=(
+                f"+{anchor_delay_minutes} min"
+                if anchor_delay_minutes >= 0
+                else f"{anchor_delay_minutes} min"
+            ),
+            description=(
+                f"Anchored at {anchor_station} using {provenance.type.value.lower()} "
+                f"delay of {anchor_delay_minutes} minutes."
+            ),
+        ),
+        ExplanationDriver(
+            factor="Data Provenance Notice",
+            impact_label=provenance.type.value,
+            description=(
+                "Forecast uses Monte Carlo section propagation from simulated scenario inputs."
+                if provenance.type.value == "SIMULATED"
+                else (
+                    f"Forecast uses {provenance.type.value.lower()} updates "
+                    f"({provenance.freshness.value})."
+                )
+            ),
+        ),
+    ]
+    if not math.isclose(disruption_factor, 1.0, rel_tol=1e-6):
+        drivers.insert(
+            1,
+            ExplanationDriver(
+                factor="Corridor Disruption Factor",
+                impact_label=f"{disruption_factor:.2f}x",
+                description=(
+                    f"Disruption multiplier {disruption_factor:.2f}x applied across "
+                    f"{disrupted_section_count} corridor section(s)."
+                ),
+            ),
+        )
+    return drivers
+
+
+def _build_plan_response(
+    *,
+    journey_id: str,
+    train_id: str,
+    origin_station: str,
+    destination_station: str,
+    journey_date: date,
+    connection_input: ConnectionInput | None,
+    scenario_mode: str,
+    preset_id: Any,
+    initial_delay_minutes: int | None,
+    disruption_factor: float | None,
+    simulate_stale: bool,
+) -> tuple[JourneyPlanResponse, bool]:
+    route = get_route_for_journey(train_id, origin_station, destination_station, journey_date)
+    first_station = route["stops"][0]["station_code"]
+
+    latest_update: CanonicalUpdate | None = None
+    is_stale = False
+
+    if scenario_mode == "LIVE":
+        updates_resp = _load_updates_for_route(train_id)
+        if updates_resp.updates:
+            latest_update = max(updates_resp.updates, key=lambda u: u.observed_at)
+            effective_delay = latest_update.delay_minutes
+            warnings: list[str] = []
+            if updates_resp.freshness_status.value == "STALE":
+                is_stale = True
+                warnings.append("STALE_OBSERVATION")
+        else:
+            effective_delay = 0
+            warnings = ["NO_LIVE_UPDATES_FALLBACK"]
+
+        provenance = SourceProvenance(
+            type=updates_resp.source_type,
+            name=updates_resp.source_name,
+            observed_at=latest_update.observed_at if latest_update else None,
+            retrieved_at=updates_resp.retrieved_at,
+            freshness=updates_resp.freshness_status,
+            age_minutes=(
+                round(
+                    (updates_resp.retrieved_at - latest_update.observed_at).total_seconds()
+                    / 60.0,
+                    2,
+                )
+                if latest_update
+                else None
+            ),
+        )
+        effective_disruption = 1.0
+        is_simulated = False
+    else:
+        applied = apply_scenario(
+            train_id=route["train_id"],
+            delay_minutes=initial_delay_minutes,
+            disruption_factor=disruption_factor,
+            preset_id=preset_id,
+            station_code=first_station,
+            origin_station=route["origin_station"],
+            destination_station=route["destination_station"],
+            journey_date=journey_date,
+            simulate_stale=simulate_stale,
+        )
+        latest_update = applied.update
+        effective_delay = applied.initial_delay_minutes
+        effective_disruption = applied.disruption_factor
+        is_stale = applied.simulate_stale
+        provenance = applied.provenance
+        warnings = list(applied.warnings)
+        is_simulated = True
+
+    effective_mode, mode_warnings = _resolve_effective_predictor_mode()
+    warnings.extend(mode_warnings)
+
+    propagation = propagate_route(
+        route,
+        latest_update=latest_update,
+        initial_delay_minutes=effective_delay,
+        disruption_factor=effective_disruption,
+        is_stale=is_stale,
+        enable_ml=(effective_mode == "LIGHTGBM"),
+    )
+    warnings.extend(propagation.warnings)
+
+    connection_assessment: ConnectionAssessment | None = None
+    alternatives = []
+    if connection_input is not None:
+        connection_assessment = evaluate_connection_risk(
+            arrival=propagation.arrival,
+            departure_at=connection_input.departure_at,
+            minimum_transfer_minutes=connection_input.minimum_transfer_minutes,
+            transfer_source=connection_input.transfer_source,
+        )
+        destination_tz = route["stops"][-1]["scheduled_arrival"].tzinfo
+        anchor_date = connection_input.departure_at.astimezone(destination_tz).date()
+        alternatives = get_alternatives(
+            arrival=propagation.arrival,
+            destination_station=route["destination_station"],
+            minimum_transfer_minutes=connection_input.minimum_transfer_minutes,
+            anchor_date=anchor_date,
+            exclude_train_id=route["train_id"],
+        )
+
+    drivers = _build_drivers(
+        anchor_station=propagation.anchor_station,
+        anchor_delay_minutes=propagation.anchor_delay_minutes,
+        disruption_factor=propagation.disruption_factor,
+        disrupted_section_count=propagation.disrupted_section_count,
+        provenance=provenance,
+    )
+
+    response = JourneyPlanResponse(
+        journey_id=journey_id,
+        train_id=route["train_id"],
+        origin_station=route["origin_station"],
+        destination_station=route["destination_station"],
+        journey_date=journey_date,
+        status="PREDICTED",
+        source=provenance,
+        arrival=propagation.arrival,
+        sections=propagation.sections,
+        connection=connection_assessment,
+        alternatives=alternatives,
+        drivers=drivers,
+        method=propagation.method,
+        model_version=propagation.model_version,
+        warnings=_dedupe(warnings),
+    )
+    return response, is_simulated
 
 
 @router.post("/v1/journeys/plan", response_model=JourneyPlanResponse)
-def plan_journey(body: JourneyPlanRequest) -> JSONResponse:
-    """Validate ``body`` against the frozen schema and return the frozen example.
+def plan_journey(
+    body: JourneyPlanRequest,
+    repo: JourneyRepository = Depends(get_journey_repository),
+) -> JourneyPlanResponse:
+    """Create a journey, compute baseline arrival quantiles + risk, and persist to DynamoDB."""
+    journey_id = f"jr_{uuid.uuid4().hex[:12]}"
+    scenario = body.scenario
 
-    The stub does not use the field values. Validation still rejects a body
-    that does not match ``JourneyPlanRequest``.
-    """
-    return JSONResponse(status_code=200, content=copy.deepcopy(_PLAN_RESPONSE))
+    if scenario is None:
+        scenario_mode = "SIMULATED"
+        preset_id = None
+        delay_arg: int | None = 0
+        disruption_arg: float | None = 1.0
+        simulate_stale = False
+    else:
+        scenario_mode = scenario.mode
+        preset_id = scenario.preset_id
+        delay_arg = (
+            scenario.initial_delay_minutes
+            if (preset_id is None or "initial_delay_minutes" in scenario.model_fields_set)
+            else None
+        )
+        disruption_arg = (
+            scenario.disruption_factor
+            if (preset_id is None or "disruption_factor" in scenario.model_fields_set)
+            else None
+        )
+        simulate_stale = scenario.simulate_stale
+
+    try:
+        response, is_simulated = _build_plan_response(
+            journey_id=journey_id,
+            train_id=body.train_id,
+            origin_station=body.origin_station,
+            destination_station=body.destination_station,
+            journey_date=body.journey_date,
+            connection_input=body.connection,
+            scenario_mode=scenario_mode,
+            preset_id=preset_id,
+            initial_delay_minutes=delay_arg,
+            disruption_factor=disruption_arg,
+            simulate_stale=simulate_stale,
+        )
+    except RouteNotFoundError as exc:
+        raise _http_error(404, "ROUTE_NOT_FOUND", str(exc)) from exc
+    except (
+        RecordValidationError,
+        ScenarioError,
+        PropagationError,
+        ConnectionRiskError,
+        AlternativesError,
+        DataProviderError,
+    ) as exc:
+        raise _http_error(422, "INVALID_JOURNEY_REQUEST", str(exc)) from exc
+
+    ttl_seconds = _SIMULATED_TTL_SECONDS if is_simulated else None
+    repo.save_journey(
+        journey_id,
+        body,
+        ttl_seconds=ttl_seconds,
+        is_simulated=is_simulated,
+    )
+    # The sort key is the call time, not source.retrieved_at (which can be a fixed
+    # fixture time), so runs never overwrite each other and "latest" is by call.
+    # META and the first prediction are two writes; if the second fails, GET returns
+    # 404 until a simulate call writes a prediction.
+    repo.save_prediction_run(
+        journey_id,
+        datetime.now(timezone.utc),
+        response,
+        ttl_seconds=ttl_seconds,
+        is_simulated=is_simulated,
+    )
+    return response
+
+
+@router.get("/v1/journeys/{journey_id}", response_model=JourneyPlanResponse)
+def get_journey(
+    journey_id: JourneyId,
+    repo: JourneyRepository = Depends(get_journey_repository),
+) -> JourneyPlanResponse:
+    """Load the latest persisted prediction for a journey from DynamoDB."""
+    try:
+        record = repo.get_journey(journey_id, include_alerts=False)
+    except ValueError as exc:
+        raise _http_error(422, "INVALID_JOURNEY_ID", str(exc)) from exc
+
+    if record is None or record.get("latest_prediction") is None:
+        raise _http_error(404, "JOURNEY_NOT_FOUND", f"Journey '{journey_id}' was not found.")
+
+    latest_payload = record["latest_prediction"].get("payload")
+    try:
+        return JourneyPlanResponse.model_validate(latest_payload)
+    except ValidationError as exc:
+        logger.error(
+            "corrupt journey prediction journey_id=%s errors=%d", journey_id, exc.error_count()
+        )
+        raise _http_error(500, "CORRUPT_JOURNEY_RECORD", "Stored journey prediction is invalid.") from exc
+
+
+@router.post("/v1/journeys/{journey_id}/simulate", response_model=JourneyPlanResponse)
+def simulate_journey(
+    journey_id: JourneyId,
+    body: SimulateRequest,
+    repo: JourneyRepository = Depends(get_journey_repository),
+) -> JourneyPlanResponse:
+    """Re-run an existing journey under a simulated delay/fog scenario and persist it."""
+    try:
+        record = repo.get_journey(journey_id, include_alerts=False)
+    except ValueError as exc:
+        raise _http_error(422, "INVALID_JOURNEY_ID", str(exc)) from exc
+
+    if record is None or record.get("meta") is None:
+        raise _http_error(404, "JOURNEY_NOT_FOUND", f"Journey '{journey_id}' was not found.")
+
+    meta_payload = record["meta"].get("payload") or {}
+    try:
+        saved_req = JourneyPlanRequest.model_validate(meta_payload)
+    except ValidationError as exc:
+        logger.error(
+            "corrupt journey metadata journey_id=%s errors=%d", journey_id, exc.error_count()
+        )
+        raise _http_error(500, "CORRUPT_JOURNEY_RECORD", "Stored journey metadata is invalid.") from exc
+
+    try:
+        response, _ = _build_plan_response(
+            journey_id=record["journey_id"],
+            train_id=saved_req.train_id,
+            origin_station=saved_req.origin_station,
+            destination_station=saved_req.destination_station,
+            journey_date=saved_req.journey_date,
+            connection_input=saved_req.connection,
+            scenario_mode="SIMULATED",
+            preset_id=body.preset_id,
+            initial_delay_minutes=body.delay_minutes,
+            disruption_factor=body.disruption_factor,
+            simulate_stale=body.simulate_stale,
+        )
+    except RouteNotFoundError as exc:
+        raise _http_error(404, "ROUTE_NOT_FOUND", str(exc)) from exc
+    except (
+        RecordValidationError,
+        ScenarioError,
+        PropagationError,
+        ConnectionRiskError,
+        AlternativesError,
+        DataProviderError,
+    ) as exc:
+        raise _http_error(422, "INVALID_SIMULATION_REQUEST", str(exc)) from exc
+
+    repo.save_prediction_run(
+        record["journey_id"],
+        datetime.now(timezone.utc),
+        response,
+        ttl_seconds=_SIMULATED_TTL_SECONDS,
+        is_simulated=True,
+    )
+    # Keep META alive as long as its newest prediction run.
+    repo.refresh_journey_ttl(record["journey_id"], _SIMULATED_TTL_SECONDS)
+    return response
+
+
+@router.get("/v1/trains/{train_id}/updates", response_model=TrainUpdatesResponse)
+def read_train_updates(
+    train_id: str,
+    freshness_threshold_minutes: int | None = Query(default=None, gt=0, le=1440),
+) -> TrainUpdatesResponse:
+    """Return normalized updates and provenance metadata for a train."""
+    try:
+        return _load_updates_for_route(
+            train_id,
+            freshness_threshold_minutes=freshness_threshold_minutes,
+        )
+    except (RecordValidationError, DataProviderError) as exc:
+        raise _http_error(422, "INVALID_TRAIN_QUERY", str(exc)) from exc
+
+
+@router.get(
+    "/v1/stations/{station_code}/transfer-config",
+    response_model=TransferConfigResponse,
+)
+def read_station_transfer_config(
+    station_code: str,
+    user_fallback_minutes: int = Query(default=25, ge=0, le=360),
+) -> TransferConfigResponse:
+    """Return validated station transfer config or an honest USER_CONFIGURED fallback."""
+    try:
+        return get_station_transfer_config(
+            station_code,
+            user_fallback_minutes=user_fallback_minutes,
+        )
+    except (RecordValidationError, DataProviderError) as exc:
+        raise _http_error(422, "INVALID_STATION_CODE", str(exc)) from exc

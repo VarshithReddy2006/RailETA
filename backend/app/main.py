@@ -14,14 +14,17 @@ import sys
 import time
 import uuid
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from mangum import Mangum
 from starlette.datastructures import State
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from app.api.routes import router
+from app.api.routes import router, validate_runtime_config
 from app.contract import load_openapi_examples
-from app.schemas import HealthResponse
+from app.schemas import ErrorDetail, ErrorEnvelope, HealthResponse
 
 logger = logging.getLogger("raileta")
 
@@ -183,8 +186,58 @@ class RequestContextMiddleware:
             )
 
 
+def _request_id_from_request(request: Request) -> str | None:
+    return getattr(request.state, "request_id", None)
+
+
+def _register_exception_handlers(app: FastAPI) -> None:
+    @app.exception_handler(RequestValidationError)
+    async def validation_exception_handler(
+        request: Request, exc: RequestValidationError
+    ) -> JSONResponse:
+        errors = exc.errors()
+        first = errors[0] if errors else {}
+        loc = ".".join(str(part) for part in first.get("loc", []) if part != "body")
+        msg = str(first.get("msg") or "Request validation failed.")
+        detail_msg = f"{loc}: {msg}" if loc else msg
+        if len(errors) > 1:
+            detail_msg += f" (and {len(errors) - 1} more)"
+        envelope = ErrorEnvelope(
+            error=ErrorDetail(
+                code="VALIDATION_ERROR",
+                message=detail_msg,
+                request_id=_request_id_from_request(request),
+            )
+        )
+        return JSONResponse(status_code=422, content=envelope.model_dump(mode="json"))
+
+    @app.exception_handler(StarletteHTTPException)
+    async def http_exception_handler(
+        request: Request, exc: StarletteHTTPException
+    ) -> JSONResponse:
+        if isinstance(exc.detail, dict) and "code" in exc.detail and "message" in exc.detail:
+            code = str(exc.detail["code"])
+            message = str(exc.detail["message"])
+        else:
+            code = "NOT_FOUND" if exc.status_code == 404 else "HTTP_ERROR"
+            message = str(exc.detail or f"Request failed with status {exc.status_code}.")
+        envelope = ErrorEnvelope(
+            error=ErrorDetail(
+                code=code,
+                message=message,
+                request_id=_request_id_from_request(request),
+            )
+        )
+        return JSONResponse(
+            status_code=exc.status_code,
+            content=envelope.model_dump(mode="json"),
+            headers=exc.headers,
+        )
+
+
 def create_app() -> FastAPI:
     _configure_logging()
+    validate_runtime_config()
     origin = allowed_origin()
     app = FastAPI(title="RAILETA", version=app_version())
     # Added first, so it runs inside the correlation middleware.
@@ -198,6 +251,7 @@ def create_app() -> FastAPI:
         max_age=600,
     )
     app.add_middleware(RequestContextMiddleware)
+    _register_exception_handlers(app)
     app.include_router(router)
 
     @app.get("/health", response_model=HealthResponse)

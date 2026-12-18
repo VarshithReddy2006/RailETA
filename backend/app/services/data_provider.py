@@ -35,6 +35,10 @@ class RecordValidationError(DataProviderError):
     """Raised when an incoming update record is malformed or contradictory."""
 
 
+class TimestampOrderError(RecordValidationError):
+    """Raised when ``observed_at`` is later than ``retrieved_at``."""
+
+
 class RouteNotFoundError(DataProviderError):
     """Raised when a train or origin-destination segment is not present in fixtures."""
 
@@ -101,7 +105,7 @@ def normalize_update(
         raise RecordValidationError(f"Malformed update record: {exc}") from exc
 
     if update.observed_at > update.retrieved_at:
-        raise RecordValidationError(
+        raise TimestampOrderError(
             "Contradictory update timestamps: observed_at cannot be later than retrieved_at."
         )
 
@@ -175,7 +179,7 @@ def compute_source_provenance(
         )
 
     if latest.observed_at > ref_retrieved:
-        raise RecordValidationError(
+        raise TimestampOrderError(
             "Contradictory provenance: latest observed_at is later than retrieved_at."
         )
 

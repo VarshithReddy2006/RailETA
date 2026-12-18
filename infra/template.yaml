@@ -29,6 +29,14 @@ Parameters:
     Description: >-
       Origin passed to the API as ALLOWED_ORIGIN for application CORS.
       Override with the deployed frontend origin before the public demo. Never use *.
+  PredictorMode:
+    Type: String
+    Default: "BASELINE"
+    AllowedValues:
+      - "BASELINE"
+      - "LIGHTGBM"
+    Description: >-
+      Inference mode flag (BASELINE or LIGHTGBM). Keeps Lambda safe from oversized ML packages.
 
 Resources:
   JourneyTable:
@@ -227,6 +235,7 @@ Resources:
           DYNAMODB_TABLE: !Ref JourneyTable
           FIXTURES_BUCKET: !Ref FixturesBucket
           ALLOWED_ORIGIN: !Ref AllowedOrigin
+          PREDICTOR_MODE: !Ref PredictorMode
       Events:
         RootAny:
           Type: HttpApi
