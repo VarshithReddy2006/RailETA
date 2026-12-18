@@ -2,12 +2,14 @@
 # Canonical steps: docs/deployment.md
 # Requires AWS CLI v2 credentials for the hackathon account (e.g. -Profile raileta).
 # Does not deploy infra/template.yaml and does not print credentials.
+# Builds against the live AWS API by default (UseMock=false). Pass -UseMock true for a
+# mock-data build. Override the API with -ApiBaseUrl or $env:RAILETA_API_BASE_URL.
 
 param(
     [string]$Profile = $env:AWS_PROFILE,
     [string]$AppId = "d2ltip3dgfto05",
     [string]$BranchName = "main",
-    [string]$ApiBaseUrl = "https://3l38hqdeqk.execute-api.ap-southeast-2.amazonaws.com",
+    [string]$ApiBaseUrl = $(if ($env:RAILETA_API_BASE_URL) { $env:RAILETA_API_BASE_URL } else { "https://3l38hqdeqk.execute-api.ap-southeast-2.amazonaws.com" }),
     [ValidateSet("true", "false")][string]$UseMock = "false"
 )
 
@@ -56,6 +58,7 @@ if ($LASTEXITCODE -ne 0) {
     throw "AWS credentials are not valid for $Region."
 }
 
+# Assigning $null to an $env: variable removes it, so unset variables are restored as unset.
 $prevApiBaseUrl = $env:VITE_API_BASE_URL
 $prevUseMock = $env:VITE_USE_MOCK
 Push-Location $Frontend
