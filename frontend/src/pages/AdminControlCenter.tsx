@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import {
   Activity,
   AlertCircle,
@@ -6,13 +6,22 @@ import {
   CheckCircle2,
   CloudFog,
   CloudRain,
+  KeyRound,
   Loader2,
+  Lock,
   RefreshCw,
   Send,
   Sun,
   Wind,
 } from 'lucide-react';
-import { apiClient } from '../api/client';
+import {
+  ApiClientError,
+  apiClient,
+  clearStoredAdminKey,
+  getStoredAdminKey,
+  hasAdminAccessConfigured,
+  setStoredAdminKey,
+} from '../api/client';
 import { fetchLiveCorridorWeather } from '../api/weatherApi';
 import { AddTrainModal } from '../components/admin/AddTrainModal';
 import { AdminFleetMap } from '../components/admin/AdminFleetMap';
@@ -33,7 +42,13 @@ interface AdminControlCenterProps {
   isAddTrainOpen: boolean;
   onCloseAddTrain: () => void;
   onThreatCountChange: (count: number) => void;
-  onBroadcastToApp: (scenario: ScenarioInput, fleet?: AdminFleetResponse) => void;
+  onBroadcastToApp: (
+    scenario: ScenarioInput,
+    fleet?: AdminFleetResponse,
+    applyToPassenger?: boolean
+  ) => Promise<void>;
+  onAdminAuthChange: () => void;
+  onExitAdmin: () => void;
   focusThreatenedSignal: number;
 }
 
@@ -109,48 +124,136 @@ export function AdminControlCenter({
   onCloseAddTrain,
   onThreatCountChange,
   onBroadcastToApp,
+  onAdminAuthChange,
+  onExitAdmin,
   focusThreatenedSignal,
 }: AdminControlCenterProps) {
   const [fleet, setFleet] = useState<AdminFleetResponse | null>(null);
   const [isLoading, setIsLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
+  // Admin Key prompt gating state
+  const [needsAdminKey, setNeedsAdminKey] = useState<boolean>(() => !hasAdminAccessConfigured());
+  const [adminKeyInput, setAdminKeyInput] = useState('');
+  const [authError, setAuthError] = useState<string | null>(null);
+
   const [selectedTrainId, setSelectedTrainId] = useState<string | null>(null);
   const [onlyThreatened, setOnlyThreatened] = useState(false);
 
   // Weather & Corridor Broadcast form state
+  const hasInitializedFormRef = useRef(false);
   const [presetId, setPresetId] = useState<ScenarioPresetId>('severe_fog');
   const [delayMinutes, setDelayMinutes] = useState(35);
   const [customSummary, setCustomSummary] = useState<string | undefined>(undefined);
   const [customVisibility, setCustomVisibility] = useState<number | undefined>(undefined);
   const [customTemp, setCustomTemp] = useState<number | undefined>(undefined);
   const [simulateStale, setSimulateStale] = useState(false);
+  const [applyToPassengerView, setApplyToPassengerView] = useState(false);
 
   const [isSyncingWeather, setIsSyncingWeather] = useState(false);
   const [isBroadcasting, setIsBroadcasting] = useState(false);
   const [broadcastBanner, setBroadcastBanner] = useState<string | null>(null);
 
-  const loadFleet = async () => {
-    setIsLoading(true);
-    setError(null);
-    try {
-      const data = await apiClient.getAdminFleet();
-      setFleet(data);
-      setPresetId(data.weather.preset_id);
-      setDelayMinutes(data.weather.initial_delay_minutes);
-      setSimulateStale(data.weather.simulate_stale);
-      onThreatCountChange(data.summary.threatened_connections_count);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to load fleet telemetry.');
-    } finally {
-      setIsLoading(false);
-    }
-  };
+  const handleAuthFailure = useCallback(
+    (err: unknown): boolean => {
+      if (err instanceof ApiClientError && (err.status === 401 || err.status === 403)) {
+        clearStoredAdminKey();
+        onAdminAuthChange();
+        setNeedsAdminKey(true);
+        setAuthError(
+          err.status === 401
+            ? `Authentication required (401): ${err.message}`
+            : `Access denied (403): ${err.message}`
+        );
+        return true;
+      }
+      return false;
+    },
+    [onAdminAuthChange]
+  );
+
+  const loadFleet = useCallback(
+    async (silent = false) => {
+      if (!hasAdminAccessConfigured()) {
+        setNeedsAdminKey(true);
+        setIsLoading(false);
+        return;
+      }
+      if (!silent) {
+        setIsLoading(true);
+      }
+      setError(null);
+      try {
+        const data = await apiClient.getAdminFleet();
+        setNeedsAdminKey(false);
+        setAuthError(null);
+        setFleet(data);
+        if (!hasInitializedFormRef.current) {
+          setPresetId(data.weather.preset_id);
+          setDelayMinutes(data.weather.initial_delay_minutes);
+          setSimulateStale(data.weather.simulate_stale);
+          hasInitializedFormRef.current = true;
+        }
+        onThreatCountChange(data.summary.threatened_connections_count);
+      } catch (err) {
+        if (!handleAuthFailure(err)) {
+          setError(err instanceof Error ? err.message : 'Failed to load fleet telemetry.');
+        }
+      } finally {
+        if (!silent) {
+          setIsLoading(false);
+        }
+      }
+    },
+    [handleAuthFailure, onThreatCountChange]
+  );
 
   useEffect(() => {
-    void loadFleet();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+    void loadFleet(false);
+  }, [loadFleet]);
+
+  // Periodic refresh every 20s, paused while the browser tab is hidden
+  useEffect(() => {
+    if (needsAdminKey) return;
+    const intervalId = window.setInterval(() => {
+      if (!document.hidden) {
+        void loadFleet(true);
+      }
+    }, 20_000);
+    const onVisibilityChange = () => {
+      if (!document.hidden) {
+        void loadFleet(true);
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => {
+      window.clearInterval(intervalId);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+    };
+  }, [loadFleet, needsAdminKey]);
+
+  const handleSubmitAdminKey = async (e: FormEvent) => {
+    e.preventDefault();
+    const clean = adminKeyInput.trim();
+    if (!clean) {
+      setAuthError('Enter your Admin API Key to unlock the Operations Control Center.');
+      return;
+    }
+    setStoredAdminKey(clean);
+    onAdminAuthChange();
+    setAuthError(null);
+    setAdminKeyInput('');
+    await loadFleet(false);
+  };
+
+  const handleLockAdmin = () => {
+    clearStoredAdminKey();
+    hasInitializedFormRef.current = false;
+    onAdminAuthChange();
+    setFleet(null);
+    setNeedsAdminKey(true);
+    setAuthError(null);
+  };
 
   useEffect(() => {
     if (focusThreatenedSignal > 0) {
@@ -236,7 +339,7 @@ export function AdminControlCenter({
       const updated = await apiClient.updateAdminWeather(payload);
       setFleet(updated);
       onThreatCountChange(updated.summary.threatened_connections_count);
-      onBroadcastToApp(
+      await onBroadcastToApp(
         {
           mode: 'SIMULATED',
           preset_id: updated.weather.preset_id,
@@ -244,32 +347,115 @@ export function AdminControlCenter({
           disruption_factor: updated.weather.disruption_factor,
           simulate_stale: updated.weather.simulate_stale,
         },
-        updated
+        updated,
+        applyToPassengerView
       );
       setBroadcastBanner(
-        `Weather broadcasted (${updated.weather.weather_summary}, +${updated.weather.initial_delay_minutes}m). Fleet & Passenger views updated.`
+        applyToPassengerView
+          ? `Weather broadcasted (${updated.weather.weather_summary}, +${updated.weather.initial_delay_minutes}m). Fleet & active Passenger trip updated.`
+          : `Corridor weather updated (${updated.weather.weather_summary}, +${updated.weather.initial_delay_minutes}m). Admin fleet recalculated.`
       );
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to broadcast weather update.');
+      if (!handleAuthFailure(err)) {
+        setError(err instanceof Error ? err.message : 'Failed to broadcast weather update.');
+      }
     } finally {
       setIsBroadcasting(false);
     }
   };
 
   const handleAddTrain = async (payload: FleetTrainCreateRequest) => {
-    const updated = await apiClient.addCustomFleetTrain(payload);
-    setFleet(updated);
-    onThreatCountChange(updated.summary.threatened_connections_count);
-    setSelectedTrainId(payload.train_id.toUpperCase());
-    setBroadcastBanner(`Added ${payload.train_id.toUpperCase()} to the live simulation fleet.`);
+    try {
+      const updated = await apiClient.addCustomFleetTrain(payload);
+      setFleet(updated);
+      onThreatCountChange(updated.summary.threatened_connections_count);
+      setSelectedTrainId(payload.train_id.toUpperCase());
+      setBroadcastBanner(`Added ${payload.train_id.toUpperCase()} to the live simulation fleet.`);
+    } catch (err) {
+      handleAuthFailure(err);
+      throw err;
+    }
   };
 
   const handleDeleteCustomTrain = async (trainId: string) => {
-    const updated = await apiClient.deleteCustomFleetTrain(trainId);
-    setFleet(updated);
-    onThreatCountChange(updated.summary.threatened_connections_count);
-    if (selectedTrainId === trainId) setSelectedTrainId(null);
+    try {
+      const updated = await apiClient.deleteCustomFleetTrain(trainId);
+      setFleet(updated);
+      onThreatCountChange(updated.summary.threatened_connections_count);
+      if (selectedTrainId === trainId) setSelectedTrainId(null);
+    } catch (err) {
+      if (!handleAuthFailure(err)) {
+        setError(err instanceof Error ? err.message : 'Failed to delete custom train.');
+      }
+    }
   };
+
+  if (needsAdminKey) {
+    return (
+      <div className="max-w-md mx-auto px-4 py-14">
+        <div className="bg-white rounded-2xl border border-slate-200 shadow-sm p-6 space-y-4">
+          <div className="flex items-center gap-3">
+            <div className="h-10 w-10 rounded-xl bg-amber-100 text-amber-700 flex items-center justify-center shrink-0">
+              <KeyRound className="h-5 w-5" />
+            </div>
+            <div>
+              <h1 className="text-base font-bold text-slate-900">Admin Access Required</h1>
+              <p className="text-xs text-slate-500">
+                Enter your <code className="font-mono text-slate-700">X-Admin-Key</code> credential
+                for this browser session.
+              </p>
+            </div>
+          </div>
+
+          {authError && (
+            <div
+              role="alert"
+              className="rounded-xl border border-red-200 bg-red-50 px-3.5 py-2.5 text-xs text-red-900 flex items-start gap-2"
+            >
+              <AlertCircle className="h-4 w-4 text-red-600 shrink-0 mt-0.5" />
+              <span>{authError}</span>
+            </div>
+          )}
+
+          <form onSubmit={(e) => void handleSubmitAdminKey(e)} className="space-y-3">
+            <div>
+              <label
+                htmlFor="adminKeyInput"
+                className="block text-xs font-medium text-slate-700 mb-1"
+              >
+                Admin API Key
+              </label>
+              <input
+                id="adminKeyInput"
+                type="password"
+                value={adminKeyInput}
+                onChange={(e) => setAdminKeyInput(e.target.value)}
+                placeholder="Enter X-Admin-Key..."
+                autoFocus
+                className="w-full px-3 py-2 text-xs rounded-xl border border-slate-300 focus:outline-none focus:ring-2 focus:ring-amber-500/30"
+              />
+            </div>
+
+            <div className="flex items-center justify-between gap-2 pt-1">
+              <button
+                type="button"
+                onClick={onExitAdmin}
+                className="px-3.5 py-2 rounded-xl border border-slate-200 text-xs font-semibold text-slate-600 hover:bg-slate-50 cursor-pointer"
+              >
+                Return to Passenger
+              </button>
+              <button
+                type="submit"
+                className="px-4 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold cursor-pointer"
+              >
+                Unlock Admin Control
+              </button>
+            </div>
+          </form>
+        </div>
+      </div>
+    );
+  }
 
   if (isLoading && !fleet) {
     return (
@@ -287,6 +473,21 @@ export function AdminControlCenter({
 
   return (
     <div className="max-w-7xl mx-auto px-4 sm:px-6 py-5 space-y-5">
+      {getStoredAdminKey() && (
+        <div className="flex items-center justify-between rounded-xl border border-slate-200 bg-white px-4 py-2 text-xs text-slate-600">
+          <span>
+            Simulated Fleet Mode · Auto-refresh active every 20s (paused when tab is hidden)
+          </span>
+          <button
+            type="button"
+            onClick={handleLockAdmin}
+            className="inline-flex items-center gap-1.5 font-semibold text-slate-700 hover:text-slate-900 cursor-pointer"
+          >
+            <Lock className="h-3.5 w-3.5" />
+            Clear Admin Key
+          </button>
+        </div>
+      )}
       {error && (
         <div
           role="alert"
@@ -469,6 +670,16 @@ export function AdminControlCenter({
                   Simulate stale telemetry (&gt;15m old)
                 </label>
 
+                <label className="flex items-center gap-2 text-xs text-slate-600 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={applyToPassengerView}
+                    onChange={(e) => setApplyToPassengerView(e.target.checked)}
+                    className="h-3.5 w-3.5 rounded border-slate-300"
+                  />
+                  Also apply weather to active Passenger view
+                </label>
+
                 <button
                   type="button"
                   disabled={isBroadcasting}
@@ -480,7 +691,9 @@ export function AdminControlCenter({
                   ) : (
                     <Send className="h-3.5 w-3.5" />
                   )}
-                  Broadcast Weather to Passengers
+                  {applyToPassengerView
+                    ? 'Broadcast Weather to Passengers'
+                    : 'Save Corridor Weather (Admin Fleet)'}
                 </button>
               </aside>
             )}

@@ -37,6 +37,13 @@ Parameters:
       - "LIGHTGBM"
     Description: >-
       Inference mode flag (BASELINE or LIGHTGBM). Keeps Lambda safe from oversized ML packages.
+  AdminApiKey:
+    Type: String
+    Default: ""
+    NoEcho: true
+    Description: >-
+      Shared secret required in X-Admin-Key header for /v1/admin/* endpoints.
+      Leave empty only to disable admin routes in AWS.
 
 Resources:
   JourneyTable:
@@ -143,6 +150,7 @@ Resources:
                   - dynamodb:GetItem
                   - dynamodb:PutItem
                   - dynamodb:UpdateItem
+                  - dynamodb:DeleteItem
                   - dynamodb:Query
                 Resource:
                   - !GetAtt JourneyTable.Arn
@@ -236,6 +244,7 @@ Resources:
           FIXTURES_BUCKET: !Ref FixturesBucket
           ALLOWED_ORIGIN: !Ref AllowedOrigin
           PREDICTOR_MODE: !Ref PredictorMode
+          ADMIN_API_KEY: !Ref AdminApiKey
       Events:
         RootAny:
           Type: HttpApi

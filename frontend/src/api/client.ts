@@ -14,7 +14,46 @@ import type {
 } from '../types/api';
 
 const USE_MOCK = import.meta.env.VITE_USE_MOCK !== 'false';
+const ENABLE_ADMIN_FLAG = import.meta.env.VITE_ENABLE_ADMIN === 'true';
+const ADMIN_KEY_STORAGE = 'raileta_admin_key';
 const API_BASE_URL = (import.meta.env.VITE_API_BASE_URL as string | undefined)?.replace(/\/+$/, '') ?? '';
+
+export function getStoredAdminKey(): string {
+  try {
+    return window.sessionStorage.getItem(ADMIN_KEY_STORAGE)?.trim() ?? '';
+  } catch {
+    return '';
+  }
+}
+
+export function setStoredAdminKey(key: string): void {
+  try {
+    const clean = key.trim();
+    if (clean) {
+      window.sessionStorage.setItem(ADMIN_KEY_STORAGE, clean);
+    } else {
+      window.sessionStorage.removeItem(ADMIN_KEY_STORAGE);
+    }
+  } catch {
+    // Ignore storage restrictions
+  }
+}
+
+export function clearStoredAdminKey(): void {
+  try {
+    window.sessionStorage.removeItem(ADMIN_KEY_STORAGE);
+  } catch {
+    // Ignore storage restrictions
+  }
+}
+
+export function isAdminSwitcherVisible(): boolean {
+  return ENABLE_ADMIN_FLAG || getStoredAdminKey().length > 0;
+}
+
+export function hasAdminAccessConfigured(): boolean {
+  return ENABLE_ADMIN_FLAG || getStoredAdminKey().length > 0;
+}
 
 export class ApiClientError extends Error {
   readonly code: string;
@@ -33,12 +72,14 @@ async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
     throw new ApiClientError('VITE_API_BASE_URL is not configured.', 'MISSING_CONFIG', 500);
   }
 
+  const adminKey = path.startsWith('/v1/admin') ? getStoredAdminKey() : '';
   const res = await fetch(`${API_BASE_URL}${path}`, {
+    ...init,
     headers: {
       'Content-Type': 'application/json',
+      ...(adminKey ? { 'X-Admin-Key': adminKey } : {}),
       ...(init?.headers ?? {}),
     },
-    ...init,
   });
 
   if (!res.ok) {
@@ -59,6 +100,7 @@ async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
 
 export const apiClient = {
   isMockMode: USE_MOCK,
+  isAdminFlagEnabled: ENABLE_ADMIN_FLAG,
 
   async health(): Promise<HealthResponse> {
     if (USE_MOCK) return mockApi.health();

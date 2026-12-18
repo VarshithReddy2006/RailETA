@@ -44,7 +44,7 @@ from app.services import (
     propagate_route,
 )
 from app.services.data_provider import TimestampOrderError, load_sample_updates
-from app.services.fleet_service import resolve_custom_fleet_route
+from app.services.fleet_service import get_active_weather, resolve_custom_fleet_route
 
 router = APIRouter()
 logger = logging.getLogger("raileta")
@@ -350,13 +350,13 @@ def plan_journey(
     scenario = body.scenario
 
     if scenario is None:
-        active_weather = repo.get_corridor_weather()
-        if isinstance(active_weather, dict):
+        if body.apply_corridor_weather:
+            active_weather = get_active_weather(repo)
             scenario_mode = "SIMULATED"
-            preset_id = active_weather.get("preset_id")
-            delay_arg = int(active_weather.get("initial_delay_minutes", 0))
-            disruption_arg = float(active_weather.get("disruption_factor", 1.0))
-            simulate_stale = bool(active_weather.get("simulate_stale", False))
+            preset_id = active_weather.preset_id
+            delay_arg = active_weather.initial_delay_minutes
+            disruption_arg = active_weather.disruption_factor
+            simulate_stale = active_weather.simulate_stale
         else:
             scenario_mode = "SIMULATED"
             preset_id = None

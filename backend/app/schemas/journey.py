@@ -37,6 +37,7 @@ class JourneyPlanRequest(FrozenSchemaModel):
     journey_date: date
     connection: ConnectionInput | None = None
     scenario: ScenarioInput | None = None
+    apply_corridor_weather: bool = False
 
     @field_validator("train_id", "origin_station", "destination_station", mode="before")
     @classmethod

@@ -4,6 +4,7 @@ import { apiClient } from '../../api/client';
 
 interface NavbarProps {
   roleMode: 'passenger' | 'admin';
+  showAdminSwitcher: boolean;
   onChangeRole: (mode: 'passenger' | 'admin') => void;
   onLookupJourney: (journeyId: string) => void;
   onGoHome: () => void;
@@ -17,6 +18,7 @@ interface NavbarProps {
 
 export function Navbar({
   roleMode,
+  showAdminSwitcher,
   onChangeRole,
   onLookupJourney,
   onGoHome,
@@ -61,35 +63,37 @@ export function Navbar({
           </div>
         </button>
 
-        {/* Center Role Switcher matching Reference Image 1 */}
-        <div
-          role="group"
-          aria-label="View mode"
-          className="inline-flex rounded-xl border border-slate-200 bg-slate-100 p-0.5"
-        >
-          <button
-            type="button"
-            onClick={() => onChangeRole('passenger')}
-            className={`px-3.5 py-1.5 text-xs font-semibold rounded-lg transition-colors cursor-pointer ${
-              roleMode === 'passenger'
-                ? 'bg-white text-slate-900 shadow-xs'
-                : 'text-slate-600 hover:text-slate-900'
-            }`}
+        {/* Center Role Switcher — hidden unless VITE_ENABLE_ADMIN=true or an X-Admin-Key is stored */}
+        {showAdminSwitcher && (
+          <div
+            role="group"
+            aria-label="View mode"
+            className="inline-flex rounded-xl border border-slate-200 bg-slate-100 p-0.5"
           >
-            Passenger
-          </button>
-          <button
-            type="button"
-            onClick={() => onChangeRole('admin')}
-            className={`px-3.5 py-1.5 text-xs font-semibold rounded-lg transition-colors cursor-pointer ${
-              roleMode === 'admin'
-                ? 'bg-amber-500 text-white shadow-xs'
-                : 'text-slate-600 hover:text-slate-900'
-            }`}
-          >
-            Admin Control
-          </button>
-        </div>
+            <button
+              type="button"
+              onClick={() => onChangeRole('passenger')}
+              className={`px-3.5 py-1.5 text-xs font-semibold rounded-lg transition-colors cursor-pointer ${
+                roleMode === 'passenger'
+                  ? 'bg-white text-slate-900 shadow-xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              Passenger
+            </button>
+            <button
+              type="button"
+              onClick={() => onChangeRole('admin')}
+              className={`px-3.5 py-1.5 text-xs font-semibold rounded-lg transition-colors cursor-pointer ${
+                roleMode === 'admin'
+                  ? 'bg-amber-500 text-white shadow-xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              Admin Control
+            </button>
+          </div>
+        )}
 
         {/* Right Controls: Admin Search + Bell + Add New Train OR Passenger Trip Loader */}
         {roleMode === 'admin' ? (

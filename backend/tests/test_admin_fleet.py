@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import logging
+
+from pydantic import ValidationError
 import pytest
 
 from app.db import JourneyRepository
@@ -14,6 +17,7 @@ from app.schemas import (
     FleetTrainCreateRequest,
     JourneyPlanResponse,
     PaceStatus,
+    RiskBand,
     ScenarioPresetId,
 )
 from app.services.fleet_service import (
@@ -21,6 +25,8 @@ from app.services.fleet_service import (
     build_admin_fleet_response,
     build_weather_config,
     get_active_weather,
+    invalidate_fleet_cache,
+    resolve_custom_fleet_route,
 )
 
 
@@ -190,7 +196,6 @@ def test_admin_and_passenger_http_routes_integration() -> None:
 
 
 def test_admin_routes_and_delete_cors_preflight() -> None:
-    pytest.importorskip("mangum")
     from fastapi.testclient import TestClient
 
     from app.main import allowed_origin, app
@@ -221,7 +226,21 @@ def test_admin_routes_and_delete_cors_preflight() -> None:
     assert updated_fleet.weather.preset_id == ScenarioPresetId.WINTER_FOG
     assert updated_fleet.weather.initial_delay_minutes == 40
 
-    # Planning without an explicit scenario should inherit persisted corridor weather.
+    # Planning without apply_corridor_weather keeps default passenger clear baseline (+0 min).
+    default_plan_res = client.post(
+        "/v1/journeys/plan",
+        json={
+            "train_id": "12728",
+            "origin_station": "HYB",
+            "destination_station": "VSKP",
+            "journey_date": "2026-12-18",
+        },
+    )
+    assert default_plan_res.status_code == 200
+    default_planned = JourneyPlanResponse.model_validate(default_plan_res.json())
+    assert default_planned.drivers[0].impact_label == "+0 min"
+
+    # Planning with apply_corridor_weather=True opts in to persisted corridor weather.
     plan_res = client.post(
         "/v1/journeys/plan",
         json={
@@ -229,6 +248,7 @@ def test_admin_routes_and_delete_cors_preflight() -> None:
             "origin_station": "HYB",
             "destination_station": "VSKP",
             "journey_date": "2026-12-18",
+            "apply_corridor_weather": True,
         },
     )
     assert plan_res.status_code == 200
@@ -256,12 +276,13 @@ def test_admin_routes_and_delete_cors_preflight() -> None:
         headers={
             "Origin": origin,
             "Access-Control-Request-Method": "DELETE",
-            "Access-Control-Request-Headers": "Content-Type",
+            "Access-Control-Request-Headers": "Content-Type, X-Admin-Key",
         },
     )
     assert preflight.status_code == 200
     assert preflight.headers["access-control-allow-origin"] == origin
     assert "DELETE" in preflight.headers["access-control-allow-methods"]
+    assert "x-admin-key" in preflight.headers["access-control-allow-headers"].lower()
 
     delete_res = client.delete(
         "/v1/admin/fleet/trains/17603-SLIP2",
@@ -271,4 +292,267 @@ def test_admin_routes_and_delete_cors_preflight() -> None:
     assert delete_res.headers["access-control-allow-origin"] == origin
     deleted_fleet = AdminFleetResponse.model_validate(delete_res.json())
     assert all(t.train_id != "17603-SLIP2" for t in deleted_fleet.trains)
+
+
+def test_admin_key_auth_enforced_and_non_dev_fail_closed(monkeypatch: pytest.MonkeyPatch) -> None:
+    from fastapi.testclient import TestClient
+
+    from app.main import app
+
+    client = TestClient(app)
+    monkeypatch.setenv("ADMIN_API_KEY", "super-secret-admin-key")
+
+    missing = client.get("/v1/admin/fleet")
+    assert missing.status_code == 401
+    assert missing.json()["error"]["code"] == "ADMIN_AUTH_REQUIRED"
+
+    wrong = client.get("/v1/admin/fleet", headers={"X-Admin-Key": "wrong-key"})
+    assert wrong.status_code == 403
+    assert wrong.json()["error"]["code"] == "ADMIN_AUTH_INVALID"
+
+    valid = client.get("/v1/admin/fleet", headers={"X-Admin-Key": "super-secret-admin-key"})
+    assert valid.status_code == 200
+
+    # Unset ADMIN_API_KEY in non-dev mode must reject all admin calls
+    monkeypatch.delenv("ADMIN_API_KEY", raising=False)
+    monkeypatch.setenv("APP_ENV", "production")
+    disabled = client.get("/v1/admin/fleet")
+    assert disabled.status_code == 403
+    assert disabled.json()["error"]["code"] == "ADMIN_AUTH_DISABLED"
+
+
+def test_corrupted_weather_record_does_not_500_and_logs_warning(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from fastapi.testclient import TestClient
+
+    from app.api.routes import get_journey_repository
+    from app.main import app
+
+    repo = _repo()
+    repo.save_corridor_weather({"preset_id": "corrupted_preset", "visibility_km": "invalid"})
+
+    with caplog.at_level(logging.WARNING, logger="raileta.fleet"):
+        cfg = get_active_weather(repo)
+    assert cfg.preset_id == ScenarioPresetId.SEVERE_FOG
+    assert any("Invalid corridor weather record" in rec.message for rec in caplog.records)
+
+    client = TestClient(app)
+    app_repo = get_journey_repository()
+    app_repo.save_corridor_weather({"preset_id": "corrupted_preset", "initial_delay_minutes": "oops"})
+    res = client.post(
+        "/v1/journeys/plan",
+        json={
+            "train_id": "12728",
+            "origin_station": "HYB",
+            "destination_station": "VSKP",
+            "journey_date": "2026-12-18",
+            "apply_corridor_weather": True,
+        },
+    )
+    assert res.status_code == 200
+
+
+def test_custom_train_conflict_and_delete_status_codes() -> None:
+    from fastapi.testclient import TestClient
+
+    from app.main import app
+
+    client = TestClient(app)
+
+    # Conflict against fixture train on POST & DELETE
+    post_fixture = client.post(
+        "/v1/admin/fleet/trains",
+        json={
+            "train_id": "12728",
+            "train_name": "Duplicate Godavari",
+            "origin_station": "HYB",
+            "destination_station": "VSKP",
+        },
+    )
+    assert post_fixture.status_code == 409
+    assert post_fixture.json()["error"]["code"] == "TRAIN_CONFLICT"
+
+    del_fixture = client.delete("/v1/admin/fleet/trains/12728")
+    assert del_fixture.status_code == 409
+    assert del_fixture.json()["error"]["code"] == "TRAIN_CONFLICT"
+
+    # Delete missing custom train -> 404
+    del_missing = client.delete("/v1/admin/fleet/trains/99999")
+    assert del_missing.status_code == 404
+    assert del_missing.json()["error"]["code"] == "TRAIN_NOT_FOUND"
+
+    # Duplicate custom train -> 409 unless overwrite=True
+    payload = {
+        "train_id": "17605",
+        "train_name": "Custom Express",
+        "origin_station": "HYB",
+        "destination_station": "TPTY",
+        "scheduled_speed_kmh": 65,
+    }
+    first = client.post("/v1/admin/fleet/trains", json=payload)
+    assert first.status_code == 200
+
+    dup = client.post("/v1/admin/fleet/trains", json=payload)
+    assert dup.status_code == 409
+
+    overwrite = client.post("/v1/admin/fleet/trains", json={**payload, "overwrite": True})
+    assert overwrite.status_code == 200
+
+
+def test_custom_train_validation_and_unknown_station_422() -> None:
+    from fastapi.testclient import TestClient
+
+    from app.main import app
+
+    with pytest.raises(ValidationError):
+        FleetTrainCreateRequest(
+            train_id="17606",
+            train_name="Bad Cutoff",
+            origin_station="HYB",
+            destination_station="TPTY",
+            connection_cutoff_hhmm="25:99",
+        )
+
+    with pytest.raises(ValidationError):
+        FleetTrainCreateRequest(
+            train_id="17606",
+            train_name="Single Stop",
+            origin_station="HYB",
+            destination_station="TPTY",
+            stops=[
+                FleetStopInput(
+                    station_code="HYB",
+                    station_name="Hyderabad",
+                    lat=17.39,
+                    lng=78.47,
+                    scheduled_offset_minutes=0,
+                )
+            ],
+        )
+
+    with pytest.raises(ValidationError):
+        FleetTrainCreateRequest(
+            train_id="17606",
+            train_name="Bad Order",
+            origin_station="HYB",
+            destination_station="TPTY",
+            stops=[
+                FleetStopInput(
+                    station_code="HYB",
+                    station_name="Hyderabad",
+                    lat=17.39,
+                    lng=78.47,
+                    scheduled_offset_minutes=50,
+                ),
+                FleetStopInput(
+                    station_code="TPTY",
+                    station_name="Tirupati",
+                    lat=13.62,
+                    lng=79.42,
+                    scheduled_offset_minutes=20,
+                ),
+            ],
+        )
+
+    client = TestClient(app)
+    unknown = client.post(
+        "/v1/admin/fleet/trains",
+        json={
+            "train_id": "17607",
+            "train_name": "Unknown Station Exp",
+            "origin_station": "HYB",
+            "destination_station": "ZZZZ",
+        },
+    )
+    assert unknown.status_code == 422
+    assert unknown.json()["error"]["code"] == "INVALID_CUSTOM_TRAIN"
+
+
+def test_custom_train_connection_cutoff_and_demo_flag() -> None:
+    repo = _repo()
+    # Early cutoff triggers HIGH_RISK / AT_RISK depending on simulated arrival
+    early_fleet = add_custom_fleet_train(
+        repo,
+        FleetTrainCreateRequest(
+            train_id="17608",
+            train_name="Tight Transfer Exp",
+            origin_station="HYB",
+            destination_station="BZA",
+            scheduled_speed_kmh=60,
+            initial_delay_minutes=45,
+            connection_cutoff_hhmm="08:05",
+            min_transfer_minutes=30,
+        ),
+    )
+    early_train = next(t for t in early_fleet.trains if t.train_id == "17608")
+    assert early_train.connection_is_demo is True
+    assert early_train.risk_band == RiskBand.HIGH_RISK
+
+    # Generous cutoff far after scheduled arrival yields ON_TIME / LOW_RISK
+    late_fleet = add_custom_fleet_train(
+        repo,
+        FleetTrainCreateRequest(
+            train_id="17608",
+            train_name="Loose Transfer Exp",
+            origin_station="HYB",
+            destination_station="BZA",
+            scheduled_speed_kmh=60,
+            initial_delay_minutes=0,
+            connection_cutoff_hhmm="23:30",
+            min_transfer_minutes=15,
+            overwrite=True,
+        ),
+    )
+    late_train = next(t for t in late_fleet.trains if t.train_id == "17608")
+    assert late_train.risk_band == RiskBand.SAFE
+
+
+def test_weather_visibility_preset_consistency_and_fog_crawl() -> None:
+    with pytest.raises(ValidationError):
+        AdminWeatherUpdateRequest(preset_id=ScenarioPresetId.CLEAR, visibility_km=0.5)
+
+    with pytest.raises(ValidationError):
+        AdminWeatherUpdateRequest(preset_id=ScenarioPresetId.SEVERE_FOG, visibility_km=6.0)
+
+    repo = _repo()
+    severe = build_weather_config(AdminWeatherUpdateRequest(preset_id=ScenarioPresetId.SEVERE_FOG))
+    repo.save_corridor_weather(severe.model_dump(mode="json"))
+    invalidate_fleet_cache()
+    fleet = build_admin_fleet_response(repo)
+    rajdhani = next(t for t in fleet.trains if t.train_id == "12302")
+    assert rajdhani.pace_status == PaceStatus.FOG_CRAWL
+
+
+def test_fleet_cache_and_o1_custom_train_lookup(monkeypatch: pytest.MonkeyPatch) -> None:
+    repo = _repo()
+    add_custom_fleet_train(
+        repo,
+        FleetTrainCreateRequest(
+            train_id="17609",
+            train_name="Cached Lookup Exp",
+            origin_station="HYB",
+            destination_station="TPTY",
+        ),
+    )
+    invalidate_fleet_cache()
+    first = build_admin_fleet_response(repo)
+
+    # Ensure second call hits TTL cache and does not recompute routes
+    def _fail_if_recomputed(*_args, **_kwargs):
+        raise AssertionError("Expected fleet response to be served from TTL cache")
+
+    monkeypatch.setattr("app.services.fleet_service._evaluate_fleet_train", _fail_if_recomputed)
+    second = build_admin_fleet_response(repo)
+    assert len(second.trains) == len(first.trains)
+
+    # Verify resolve_custom_fleet_route uses get_custom_fleet_train (O(1)) not list_custom_fleet_trains
+    def _fail_list():
+        raise AssertionError("Expected O(1) get_custom_fleet_train instead of list scan")
+
+    monkeypatch.setattr(repo, "list_custom_fleet_trains", _fail_list)
+    route = resolve_custom_fleet_route(repo, "17609", "HYB", "TPTY", first.weather.updated_at.date())
+    assert route is not None
+    assert route["train_id"] == "17609"
+
 

@@ -31,6 +31,7 @@ export interface JourneyPlanRequest {
   journey_date: string; // YYYY-MM-DD
   connection?: ConnectionInput;
   scenario?: ScenarioInput;
+  apply_corridor_weather?: boolean;
 }
 
 export interface SimulateRequest {
@@ -190,6 +191,7 @@ export interface FleetTrainCreateRequest {
   connection_cutoff_hhmm?: string | null;
   min_transfer_minutes: number;
   stops: FleetStopInput[];
+  overwrite?: boolean;
 }
 
 export interface FleetTrainStatus {
@@ -217,6 +219,7 @@ export interface FleetTrainStatus {
   eta_p50: string;
   eta_p90: string;
   risk_band: RiskBand;
+  connection_is_demo?: boolean;
   is_in_fog_zone: boolean;
   is_custom: boolean;
   drivers: ExplanationDriver[];

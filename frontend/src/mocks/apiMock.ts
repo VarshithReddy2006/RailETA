@@ -433,10 +433,17 @@ export const mockApi = {
   },
 
   async addCustomFleetTrain(req: FleetTrainCreateRequest): Promise<AdminFleetResponse> {
-    const list = loadCustomTrains().filter(
-      (t) => t.train_id.toUpperCase() !== req.train_id.trim().toUpperCase()
-    );
-    list.push({ ...req, train_id: req.train_id.trim().toUpperCase() });
+    const cleanId = req.train_id.trim().toUpperCase();
+    const fixtureIds = new Set(['12728', '12302', '12734', '12759', '12627', '12841']);
+    if (fixtureIds.has(cleanId)) {
+      throw new Error(`Train ${cleanId} already exists in the canonical corridor fleet.`);
+    }
+    const existing = loadCustomTrains();
+    if (!req.overwrite && existing.some((t) => t.train_id.toUpperCase() === cleanId)) {
+      throw new Error(`Custom train ${cleanId} already exists. Enable overwrite to replace it.`);
+    }
+    const list = existing.filter((t) => t.train_id.toUpperCase() !== cleanId);
+    list.push({ ...req, train_id: cleanId });
     saveCustomTrains(list);
     return buildMockAdminFleet(loadMockWeather());
   },
@@ -710,7 +717,7 @@ async function buildMockAdminFleet(weather: AdminWeatherConfig): Promise<AdminFl
 
     let speedKmh = spec.scheduledSpeed;
     let paceStatus: PaceStatus = 'NORMAL';
-    if (activeFogHere && weather.visibility_km <= 1.0) {
+    if (activeFogHere && weather.preset_id === 'severe_fog') {
       speedKmh = Math.max(24, Math.round(spec.scheduledSpeed * 0.39));
       paceStatus = 'FOG_CRAWL';
     } else if (activeFogHere || effectiveDelay >= 14) {
@@ -755,6 +762,7 @@ async function buildMockAdminFleet(weather: AdminWeatherConfig): Promise<AdminFl
       eta_p50: last.predicted_p50,
       eta_p90: last.predicted_p90,
       risk_band: riskBand,
+      connection_is_demo: Boolean(spec.isCustom),
       is_in_fog_zone: isFoggedTrain,
       is_custom: spec.isCustom,
       drivers: [

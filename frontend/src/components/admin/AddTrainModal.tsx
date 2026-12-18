@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState, type FormEvent } from 'react';
 import { CloudFog, Loader2, Train, X } from 'lucide-react';
+import { ApiClientError } from '../../api/client';
 import {
   findTrainsForCorridor,
   loadIndiaRailData,
@@ -78,29 +79,32 @@ export function AddTrainModal({ isOpen, onClose, onAddTrain }: AddTrainModalProp
       setError('Origin and Destination must be different.');
       return;
     }
+    if (!resolvedPreview || resolvedPreview.stops.length < 2) {
+      setError(
+        'No valid corridor stops could be resolved for this Train Number and Origin/Destination. Pick one of the matching timetable trains or choose stations with a valid schedule.'
+      );
+      return;
+    }
 
-    const stopsPayload: FleetStopInput[] =
-      resolvedPreview && resolvedPreview.stops.length >= 2
-        ? resolvedPreview.stops.map((st, idx, arr) => ({
-            station_code: st.station.c,
-            station_name: st.station.n,
-            lat: st.station.la,
-            lng: st.station.ln,
-            scheduled_arrival_hhmm: st.arr || null,
-            scheduled_departure_hhmm: st.dep || null,
-            day_offset: Math.max(0, (st.day || 1) - (arr[0].day || 1)),
-            dwell_minutes: idx === 0 || idx === arr.length - 1 ? 0 : 2,
-            is_fog_corridor: st.station.la >= 22.0,
-          }))
-        : [];
+    const stopsPayload: FleetStopInput[] = resolvedPreview.stops.map((st, idx, arr) => ({
+      station_code: st.station.c,
+      station_name: st.station.n,
+      lat: st.station.la,
+      lng: st.station.ln,
+      scheduled_arrival_hhmm: st.arr || null,
+      scheduled_departure_hhmm: st.dep || null,
+      day_offset: Math.max(0, (st.day || 1) - (arr[0].day || 1)),
+      dwell_minutes: idx === 0 || idx === arr.length - 1 ? 0 : 2,
+      is_fog_corridor: st.station.la >= 22.0,
+    }));
 
     setIsSubmitting(true);
     try {
       await onAddTrain({
         train_id: cleanId,
         train_name: cleanName,
-        origin_station: stopsPayload[0]?.station_code ?? cleanFrom,
-        destination_station: stopsPayload[stopsPayload.length - 1]?.station_code ?? cleanTo,
+        origin_station: stopsPayload[0].station_code,
+        destination_station: stopsPayload[stopsPayload.length - 1].station_code,
         scheduled_speed_kmh: scheduledSpeed,
         initial_delay_minutes: initialDelay,
         starting_progress_pct: startingProgress,
@@ -110,7 +114,11 @@ export function AddTrainModal({ isOpen, onClose, onAddTrain }: AddTrainModalProp
       });
       onClose();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to add train to fleet.');
+      if (err instanceof ApiClientError && (err.status === 409 || err.status === 422)) {
+        setError(`Error ${err.status} (${err.code}): ${err.message}`);
+      } else {
+        setError(err instanceof Error ? err.message : 'Failed to add train to fleet.');
+      }
     } finally {
       setIsSubmitting(false);
     }
@@ -346,13 +354,23 @@ export function AddTrainModal({ isOpen, onClose, onAddTrain }: AddTrainModalProp
           </div>
 
           {/* Preview Strip */}
-          <div className="rounded-xl border border-sky-200 bg-sky-50/70 px-3.5 py-2.5 flex items-center gap-2 text-xs text-sky-950">
-            <CloudFog className="h-4 w-4 text-sky-700 shrink-0" />
-            <span>
-              <strong>{stopCount > 0 ? stopCount : 2}</strong> real scheduled halts loaded ·
-              Auto-responds to Admin Weather &amp; Open-Meteo
-            </span>
-          </div>
+          {stopCount >= 2 ? (
+            <div className="rounded-xl border border-sky-200 bg-sky-50/70 px-3.5 py-2.5 flex items-center gap-2 text-xs text-sky-950">
+              <CloudFog className="h-4 w-4 text-sky-700 shrink-0" />
+              <span>
+                <strong>{stopCount}</strong> real scheduled halts loaded · Auto-responds to Admin
+                Weather &amp; Open-Meteo
+              </span>
+            </div>
+          ) : (
+            <div className="rounded-xl border border-amber-200 bg-amber-50 px-3.5 py-2.5 flex items-center gap-2 text-xs text-amber-900">
+              <CloudFog className="h-4 w-4 text-amber-700 shrink-0" />
+              <span>
+                No scheduled corridor stops resolved yet for {origin} → {destination}. Select a
+                matching timetable train above to resolve stops before submitting.
+              </span>
+            </div>
+          )}
 
           {/* Footer Buttons */}
           <div className="flex items-center justify-end gap-2.5 pt-1">
@@ -365,8 +383,8 @@ export function AddTrainModal({ isOpen, onClose, onAddTrain }: AddTrainModalProp
             </button>
             <button
               type="submit"
-              disabled={isSubmitting}
-              className="px-4 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 disabled:opacity-60 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+              disabled={isSubmitting || stopCount < 2}
+              className="px-4 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 disabled:opacity-60 disabled:cursor-not-allowed text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
             >
               {isSubmitting ? (
                 <Loader2 className="h-3.5 w-3.5 animate-spin" />

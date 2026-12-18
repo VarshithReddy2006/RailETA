@@ -530,6 +530,19 @@ class JourneyRepository:
         self._table.put_item(Item=_to_dynamo_value(item))
         return item
 
+    def get_custom_fleet_train(self, train_id: str) -> dict[str, Any] | None:
+        """Load a single custom Admin-added train by ID (O(1) GetItem lookup)."""
+        clean_train = _require_identifier(train_id.upper(), "train_id")
+        raw = self._table.get_item(
+            Key={"PK": "FLEET#CUSTOM", "SK": f"TRAIN#{clean_train}"},
+            ConsistentRead=True,
+        ).get("Item")
+        if not raw:
+            return None
+        parsed = _from_dynamo_value(raw)
+        payload = parsed.get("payload")
+        return payload if isinstance(payload, dict) else None
+
     def list_custom_fleet_trains(self) -> list[dict[str, Any]]:
         """List all custom Admin-added trains persisted in DynamoDB."""
         results: list[dict[str, Any]] = []
@@ -550,7 +563,10 @@ class JourneyRepository:
             query_kwargs["ExclusiveStartKey"] = last_key
         return results
 
-    def delete_custom_fleet_train(self, train_id: str) -> None:
-        """Delete a custom Admin-added train from the simulation fleet."""
+    def delete_custom_fleet_train(self, train_id: str) -> bool:
+        """Delete a custom Admin-added train; return True if it existed, False otherwise."""
         clean_train = _require_identifier(train_id.upper(), "train_id")
+        if self.get_custom_fleet_train(clean_train) is None:
+            return False
         self._table.delete_item(Key={"PK": "FLEET#CUSTOM", "SK": f"TRAIN#{clean_train}"})
+        return True

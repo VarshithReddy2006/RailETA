@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useState } from 'react';
-import { apiClient } from './api/client';
+import { apiClient, hasAdminAccessConfigured, isAdminSwitcherVisible } from './api/client';
 import { Navbar } from './components/common/Navbar';
 import { AdminControlCenter } from './pages/AdminControlCenter';
 import { DashboardPage } from './pages/DashboardPage';
 import { SetupPage } from './pages/SetupPage';
 import type {
+  AdminFleetResponse,
   AlertSubscriptionRequest,
   JourneyPlanRequest,
   JourneyPlanResponse,
@@ -13,9 +14,9 @@ import type {
 
 const DEFAULT_SCENARIO: ScenarioInput = {
   mode: 'SIMULATED',
-  preset_id: 'severe_fog',
-  initial_delay_minutes: 35,
-  disruption_factor: 1.5,
+  preset_id: 'clear',
+  initial_delay_minutes: 0,
+  disruption_factor: 1.0,
   simulate_stale: false,
 };
 
@@ -51,10 +52,13 @@ export default function App() {
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
   // Admin Control Center UI state
+  const [adminAuthRevision, setAdminAuthRevision] = useState(0);
   const [adminSearchQuery, setAdminSearchQuery] = useState('');
   const [isAddTrainOpen, setIsAddTrainOpen] = useState(false);
   const [threatCount, setThreatCount] = useState(0);
   const [focusThreatenedSignal, setFocusThreatenedSignal] = useState(0);
+
+  const showAdminSwitcher = adminAuthRevision >= 0 && isAdminSwitcherVisible();
 
   const handlePlanJourney = async (payload: JourneyPlanRequest) => {
     setIsLoading(true);
@@ -93,36 +97,41 @@ export default function App() {
     if (initialId) {
       void handleLookupJourney(initialId);
     }
-    void apiClient
-      .getAdminWeather()
-      .then((wx) => {
-        setActiveScenario({
-          mode: 'SIMULATED',
-          preset_id: wx.preset_id,
-          initial_delay_minutes: wx.initial_delay_minutes,
-          disruption_factor: wx.disruption_factor,
-          simulate_stale: wx.simulate_stale,
-        });
-      })
-      .catch(() => {
-        // Keep default scenario if backend weather endpoint unavailable
-      });
   }, [handleLookupJourney]);
 
-  const handleBroadcastFromAdmin = (scenario: ScenarioInput) => {
+  useEffect(() => {
+    if (roleMode !== 'admin' || !hasAdminAccessConfigured()) return;
+    void apiClient.getAdminWeather().catch(() => {
+      // AdminControlCenter surfaces 401/403 or load errors with full context
+    });
+  }, [roleMode, adminAuthRevision]);
+
+  const handleBroadcastFromAdmin = async (
+    scenario: ScenarioInput,
+    _fleet?: AdminFleetResponse,
+    applyToPassenger = false
+  ): Promise<void> => {
+    if (!applyToPassenger) {
+      return;
+    }
     setActiveScenario(scenario);
     if (journeyData) {
-      void apiClient
-        .simulateJourney(journeyData.journey_id, {
+      try {
+        const updated = await apiClient.simulateJourney(journeyData.journey_id, {
           preset_id: scenario.preset_id,
           delay_minutes: scenario.initial_delay_minutes,
           disruption_factor: scenario.disruption_factor,
           simulate_stale: scenario.simulate_stale,
-        })
-        .then((updated) => setJourneyData(updated))
-        .catch(() => {
-          // Ignore if active passenger trip isn't on current backend fixture
         });
+        setJourneyData(updated);
+      } catch (err) {
+        const msg =
+          err instanceof Error
+            ? `Failed to apply broadcast to active passenger journey (${journeyData.journey_id}): ${err.message}`
+            : `Failed to apply broadcast to active passenger journey (${journeyData.journey_id}).`;
+        setErrorMessage(msg);
+        throw new Error(msg);
+      }
     }
   };
 
@@ -145,6 +154,7 @@ export default function App() {
     <div className="min-h-screen bg-slate-50 text-slate-900 flex flex-col">
       <Navbar
         roleMode={roleMode}
+        showAdminSwitcher={showAdminSwitcher}
         onChangeRole={(mode) => {
           setErrorMessage(null);
           setRoleMode(mode);
@@ -172,6 +182,8 @@ export default function App() {
             onCloseAddTrain={() => setIsAddTrainOpen(false)}
             onThreatCountChange={setThreatCount}
             onBroadcastToApp={handleBroadcastFromAdmin}
+            onAdminAuthChange={() => setAdminAuthRevision((n) => n + 1)}
+            onExitAdmin={() => setRoleMode('passenger')}
             focusThreatenedSignal={focusThreatenedSignal}
           />
         ) : view === 'setup' ? (

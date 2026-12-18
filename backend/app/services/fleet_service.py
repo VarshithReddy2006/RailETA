@@ -3,8 +3,14 @@
 from __future__ import annotations
 
 from datetime import date, datetime, timedelta, timezone
+import json
+import logging
 import math
+import threading
+import time
 from typing import Any
+
+from pydantic import ValidationError
 
 from app.db import JourneyRepository
 from app.schemas import (
@@ -29,6 +35,27 @@ from app.services.data_provider import (
 )
 from app.services.propagation import propagate_route
 from app.services.scenario_adapter import apply_scenario
+
+logger = logging.getLogger("raileta")
+
+_FLEET_CACHE_TTL_SECONDS = 20.0
+_FLEET_CACHE_LOCK = threading.Lock()
+_FLEET_CACHE: dict[tuple[Any, ...], tuple[float, AdminFleetResponse]] = {}
+
+
+class FleetConflictError(ValueError):
+    """Raised when adding or deleting a train conflicts with an existing fixture or custom train."""
+
+
+class FleetNotFoundError(ValueError):
+    """Raised when a requested custom train does not exist."""
+
+
+def invalidate_fleet_cache() -> None:
+    """Clear the cached Admin fleet responses (used on mutations and in test isolation)."""
+    with _FLEET_CACHE_LOCK:
+        _FLEET_CACHE.clear()
+
 
 _PRESET_DEFAULTS: dict[ScenarioPresetId, dict[str, Any]] = {
     ScenarioPresetId.CLEAR: {
@@ -70,71 +97,6 @@ _TRAIN_BASE_SPECS: dict[str, dict[str, Any]] = {
     "DEMO-101": {"speed": 72, "progress": 28.0, "delay_bias": 0, "cutoff_offset_min": 35},
 }
 
-
-def default_weather_config() -> AdminWeatherConfig:
-    """Return initial default corridor weather when DynamoDB has no saved override."""
-    return AdminWeatherConfig(
-        preset_id=ScenarioPresetId.SEVERE_FOG,
-        initial_delay_minutes=35,
-        disruption_factor=1.5,
-        simulate_stale=False,
-        weather_summary="Dense Fog · 14°C · 0.6 km vis",
-        visibility_km=0.6,
-        temperature_c=14.0,
-        updated_at=datetime.now(timezone.utc),
-    )
-
-
-def build_weather_config(req: AdminWeatherUpdateRequest) -> AdminWeatherConfig:
-    """Resolve explicit or preset-default AdminWeatherConfig."""
-    preset_meta = _PRESET_DEFAULTS[req.preset_id]
-    scenarios = load_scenarios_fixture().get("presets", {})
-    fixture_preset = scenarios.get(req.preset_id.value, {})
-    factor = (
-        req.disruption_factor
-        if req.disruption_factor is not None
-        else float(fixture_preset.get("disruption_factor", preset_meta["factor"]))
-    )
-    vis = req.visibility_km if req.visibility_km is not None else float(preset_meta["visibility_km"])
-    temp = req.temperature_c if req.temperature_c is not None else float(preset_meta["temperature_c"])
-    summary = (
-        req.weather_summary.strip()
-        if req.weather_summary and req.weather_summary.strip()
-        else str(preset_meta["summary"])
-    )
-    return AdminWeatherConfig(
-        preset_id=req.preset_id,
-        initial_delay_minutes=req.initial_delay_minutes,
-        disruption_factor=factor,
-        simulate_stale=req.simulate_stale,
-        weather_summary=summary,
-        visibility_km=vis,
-        temperature_c=temp,
-        updated_at=datetime.now(timezone.utc),
-    )
-
-
-def get_active_weather(repo: JourneyRepository) -> AdminWeatherConfig:
-    """Load persisted corridor weather from DynamoDB or return default."""
-    raw = repo.get_corridor_weather()
-    if not raw:
-        return default_weather_config()
-    try:
-        return AdminWeatherConfig.model_validate(raw)
-    except Exception:
-        return default_weather_config()
-
-
-def _haversine_km(lat1: float, lng1: float, lat2: float, lng2: float) -> float:
-    r = 6371.0
-    p1 = math.radians(lat1)
-    p2 = math.radians(lat2)
-    dp = math.radians(lat2 - lat1)
-    dl = math.radians(lng2 - lng1)
-    a = math.sin(dp / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2
-    return r * 2 * math.atan2(math.sqrt(a), math.sqrt(1 - a))
-
-
 _MAJOR_INDIA_STATIONS: dict[str, tuple[str, float, float]] = {
     "HYB": ("HYDERABAD DECCAN", 17.3924, 78.4673),
     "SC": ("SECUNDERABAD JN", 17.4344, 78.5013),
@@ -170,6 +132,77 @@ _MAJOR_INDIA_STATIONS: dict[str, tuple[str, float, float]] = {
 }
 
 
+_DEFAULT_WEATHER_UPDATED_AT = datetime(2026, 12, 18, 0, 0, tzinfo=timezone.utc)
+
+
+def default_weather_config() -> AdminWeatherConfig:
+    """Return initial default corridor weather when DynamoDB has no saved override."""
+    return AdminWeatherConfig(
+        preset_id=ScenarioPresetId.SEVERE_FOG,
+        initial_delay_minutes=35,
+        disruption_factor=1.5,
+        simulate_stale=False,
+        weather_summary="Dense Fog · 14°C · 0.6 km vis",
+        visibility_km=0.6,
+        temperature_c=14.0,
+        updated_at=_DEFAULT_WEATHER_UPDATED_AT,
+    )
+
+
+def build_weather_config(req: AdminWeatherUpdateRequest) -> AdminWeatherConfig:
+    """Resolve explicit or preset-default AdminWeatherConfig."""
+    preset_meta = _PRESET_DEFAULTS[req.preset_id]
+    scenarios = load_scenarios_fixture().get("presets", {})
+    fixture_preset = scenarios.get(req.preset_id.value, {})
+    factor = (
+        req.disruption_factor
+        if req.disruption_factor is not None
+        else float(fixture_preset.get("disruption_factor", preset_meta["factor"]))
+    )
+    vis = req.visibility_km if req.visibility_km is not None else float(preset_meta["visibility_km"])
+    temp = req.temperature_c if req.temperature_c is not None else float(preset_meta["temperature_c"])
+    summary = (
+        req.weather_summary.strip()
+        if req.weather_summary and req.weather_summary.strip()
+        else str(preset_meta["summary"])
+    )
+    return AdminWeatherConfig(
+        preset_id=req.preset_id,
+        initial_delay_minutes=req.initial_delay_minutes,
+        disruption_factor=factor,
+        simulate_stale=req.simulate_stale,
+        weather_summary=summary,
+        visibility_km=vis,
+        temperature_c=temp,
+        updated_at=datetime.now(timezone.utc),
+    )
+
+
+def get_active_weather(repo: JourneyRepository) -> AdminWeatherConfig:
+    """Load persisted corridor weather from DynamoDB or fall back safely on invalid records."""
+    raw = repo.get_corridor_weather()
+    if not raw:
+        return default_weather_config()
+    try:
+        return AdminWeatherConfig.model_validate(raw)
+    except ValidationError as exc:
+        logger.warning(
+            "Invalid corridor weather record in repository; using default weather: %s",
+            exc,
+        )
+        return default_weather_config()
+
+
+def _haversine_km(lat1: float, lng1: float, lat2: float, lng2: float) -> float:
+    r = 6371.0
+    p1 = math.radians(lat1)
+    p2 = math.radians(lat2)
+    dp = math.radians(lat2 - lat1)
+    dl = math.radians(lng2 - lng1)
+    a = math.sin(dp / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2
+    return r * 2 * math.atan2(math.sqrt(a), math.sqrt(1 - a))
+
+
 def _lookup_station_info(code: str) -> tuple[str, float, float]:
     clean = code.strip().upper()
     routes_map = load_routes_fixture().get("routes", {})
@@ -183,7 +216,9 @@ def _lookup_station_info(code: str) -> tuple[str, float, float]:
                 )
     if clean in _MAJOR_INDIA_STATIONS:
         return _MAJOR_INDIA_STATIONS[clean]
-    return (clean, 21.1458, 79.0882)
+    raise ValueError(
+        f"Unknown station code '{clean}'. Provide explicit stop coordinates or select a known station."
+    )
 
 
 def _custom_route_dict(custom: dict[str, Any], journey_date: date) -> dict[str, Any]:
@@ -234,10 +269,12 @@ def _custom_route_dict(custom: dict[str, Any], journey_date: date) -> dict[str, 
     for idx, st in enumerate(stops_raw):
         hhmm = st.get("scheduled_arrival_hhmm") or st.get("scheduled_departure_hhmm")
         if hhmm and ":" in str(hhmm):
-            hh, mm = [int(x) for x in str(hhmm).split(":")[:2]]
+            hh, mm = (int(x) for x in str(hhmm).split(":")[:2])
             day_off = int(st.get("day_offset", 0))
             dt = (
-                datetime(journey_date.year, journey_date.month, journey_date.day, hh, mm, tzinfo=IST_OFFSET)
+                datetime(
+                    journey_date.year, journey_date.month, journey_date.day, hh, mm, tzinfo=IST_OFFSET
+                )
                 + timedelta(days=day_off)
             ).astimezone(timezone.utc)
             if idx > 0 and dt <= prev_dt:
@@ -304,7 +341,10 @@ def _evaluate_fleet_train(
     is_custom: bool,
 ) -> FleetTrainStatus:
     train_id = str(route["train_id"])
-    spec = _TRAIN_BASE_SPECS.get(train_id, {"speed": 70, "progress": 38.0, "delay_bias": -10, "cutoff_offset_min": 40})
+    spec = _TRAIN_BASE_SPECS.get(
+        train_id,
+        {"speed": 70, "progress": 38.0, "delay_bias": -10, "cutoff_offset_min": 40},
+    )
     custom_meta = route.get("custom_meta") or {}
 
     scheduled_speed = int(custom_meta.get("scheduled_speed_kmh", spec["speed"]))
@@ -319,7 +359,11 @@ def _evaluate_fleet_train(
     has_fog_stops = any(bool(s.get("is_fog_corridor")) for s in route["stops"])
     is_northern_fog = any(float(s.get("lat") or 0.0) >= 22.0 for s in route["stops"])
     weather_is_foggy = weather.preset_id in (ScenarioPresetId.WINTER_FOG, ScenarioPresetId.SEVERE_FOG)
-    effective_factor = weather.disruption_factor if (has_fog_stops or is_northern_fog or not weather_is_foggy) else min(1.15, weather.disruption_factor)
+    effective_factor = (
+        weather.disruption_factor
+        if (has_fog_stops or is_northern_fog or not weather_is_foggy)
+        else min(1.15, weather.disruption_factor)
+    )
 
     applied = apply_scenario(
         train_id=train_id,
@@ -356,7 +400,8 @@ def _evaluate_fleet_train(
         or (weather_is_foggy and (is_northern_fog or has_fog_stops))
     )
 
-    if is_in_fog_zone and weather.visibility_km <= 1.0:
+    # Derive pace status consistently from preset_id + fog zone + delay
+    if is_in_fog_zone and weather.preset_id == ScenarioPresetId.SEVERE_FOG:
         speed_kmh = max(24, round(scheduled_speed * 0.39))
         pace_status = PaceStatus.FOG_CRAWL
     elif is_in_fog_zone or effective_delay >= 15:
@@ -371,13 +416,25 @@ def _evaluate_fleet_train(
 
     speed_delta_pct = round(((speed_kmh - scheduled_speed) / max(1, scheduled_speed)) * 100)
 
-    # Connection evaluation relative to scheduled arrival + cutoff buffer
-    cutoff_minutes = int(spec.get("cutoff_offset_min", 40))
+    # Connection evaluation: honor custom train connection_cutoff_hhmm when supplied
     min_transfer = int(custom_meta.get("min_transfer_minutes", 25))
-    conn_dep = propagation.arrival.scheduled_at + timedelta(minutes=cutoff_minutes + min_transfer)
+    cutoff_hhmm = custom_meta.get("connection_cutoff_hhmm")
+    if is_custom and isinstance(cutoff_hhmm, str) and ":" in cutoff_hhmm:
+        ch, cm = (int(x) for x in cutoff_hhmm.split(":")[:2])
+        sched_arr_ist = propagation.arrival.scheduled_at.astimezone(IST_OFFSET)
+        conn_ist = sched_arr_ist.replace(hour=ch, minute=cm, second=0, microsecond=0)
+        if conn_ist < sched_arr_ist - timedelta(hours=6):
+            conn_ist += timedelta(days=1)
+        conn_dep = conn_ist.astimezone(timezone.utc)
+    else:
+        cutoff_minutes = int(spec.get("cutoff_offset_min", 40))
+        conn_dep = propagation.arrival.scheduled_at + timedelta(minutes=cutoff_minutes + min_transfer)
+
+    # Only shift past dates forward for demo evaluation, and flag connection_is_demo=True transparently
+    connection_is_demo = False
     if conn_dep <= datetime.now(timezone.utc):
-        # Keep demo connection in the future for live showcase evaluation
-        conn_dep = propagation.arrival.scheduled_at + timedelta(days=365, minutes=cutoff_minutes + min_transfer)
+        connection_is_demo = True
+        conn_dep = conn_dep + timedelta(days=365)
         arr_for_risk = propagation.arrival.model_copy(
             update={
                 "scheduled_at": propagation.arrival.scheduled_at + timedelta(days=365),
@@ -407,7 +464,7 @@ def _evaluate_fleet_train(
             description=(
                 f"Visibility {weather.visibility_km:.1f} km restricts speed to {speed_kmh} km/h."
                 if is_in_fog_zone
-                else "Clear downstream corridor visibility allows normal pace."
+                else "Clear downstream visibility allows normal pace."
             ),
         ),
         ExplanationDriver(
@@ -418,11 +475,13 @@ def _evaluate_fleet_train(
         ExplanationDriver(
             factor="Intermediate Station Dwell",
             impact_label=f"{propagation.total_intermediate_dwell_minutes} min total",
-            description=f"Across {len(sections)} scheduled halts toward {route['destination_station']}.",
+            description=f"Across {len(sections)} scheduled halts to {route['destination_station']}.",
         ),
     ]
 
-    p50_delay = max(0, round((propagation.arrival.p50 - propagation.arrival.scheduled_at).total_seconds() / 60.0))
+    p50_delay = max(
+        0, round((propagation.arrival.p50 - propagation.arrival.scheduled_at).total_seconds() / 60.0)
+    )
 
     return FleetTrainStatus(
         train_id=train_id,
@@ -449,6 +508,7 @@ def _evaluate_fleet_train(
         eta_p50=propagation.arrival.p50,
         eta_p90=propagation.arrival.p90,
         risk_band=conn_eval.risk_band,
+        connection_is_demo=connection_is_demo,
         is_in_fog_zone=is_in_fog_zone,
         is_custom=is_custom,
         drivers=drivers,
@@ -457,8 +517,18 @@ def _evaluate_fleet_train(
 
 
 def build_admin_fleet_response(repo: JourneyRepository) -> AdminFleetResponse:
-    """Assemble the complete Admin Control Center fleet + weather response."""
+    """Assemble the complete Admin Control Center fleet + weather response with a short TTL cache."""
     weather = get_active_weather(repo)
+    custom_trains = repo.list_custom_fleet_trains()
+    custom_sig = json.dumps(custom_trains, sort_keys=True, default=str)
+    cache_key = (id(repo), weather.updated_at.isoformat(), weather.preset_id.value, weather.initial_delay_minutes, custom_sig)
+
+    now_mono = time.monotonic()
+    with _FLEET_CACHE_LOCK:
+        cached = _FLEET_CACHE.get(cache_key)
+        if cached is not None and (now_mono - cached[0]) < _FLEET_CACHE_TTL_SECONDS:
+            return cached[1]
+
     today = datetime.now(IST_OFFSET).date()
     fixture_routes = load_routes_fixture().get("routes", {})
 
@@ -477,7 +547,7 @@ def build_admin_fleet_response(repo: JourneyRepository) -> AdminFleetResponse:
         )
         trains.append(_evaluate_fleet_train(route, weather, today, is_custom=False))
 
-    for custom in repo.list_custom_fleet_trains():
+    for custom in custom_trains:
         cid = str(custom.get("train_id", "")).upper()
         if not cid or cid in seen_ids:
             continue
@@ -488,7 +558,7 @@ def build_admin_fleet_response(repo: JourneyRepository) -> AdminFleetResponse:
     moving_slow = sum(1 for t in trains if t.pace_status in (PaceStatus.SLOW, PaceStatus.FOG_CRAWL))
     threatened = sum(1 for t in trains if t.risk_band in (RiskBand.AT_RISK, RiskBand.HIGH_RISK))
 
-    return AdminFleetResponse(
+    response = AdminFleetResponse(
         generated_at=datetime.now(timezone.utc),
         weather=weather,
         summary=AdminFleetSummary(
@@ -499,12 +569,51 @@ def build_admin_fleet_response(repo: JourneyRepository) -> AdminFleetResponse:
         trains=trains,
     )
 
+    with _FLEET_CACHE_LOCK:
+        _FLEET_CACHE.clear()
+        _FLEET_CACHE[cache_key] = (now_mono, response)
+
+    return response
+
 
 def add_custom_fleet_train(
     repo: JourneyRepository, req: FleetTrainCreateRequest
 ) -> AdminFleetResponse:
-    """Persist a new custom train into the Admin simulation fleet and return updated fleet."""
-    repo.save_custom_fleet_train(req.train_id, req.model_dump(mode="json"))
+    """Validate and persist a new custom train into the Admin simulation fleet."""
+    clean_id = req.train_id.strip().upper()
+    fixture_routes = {k.upper(): v for k, v in (load_routes_fixture().get("routes", {})).items()}
+    if clean_id in fixture_routes:
+        raise FleetConflictError(
+            f"Train '{clean_id}' already exists in canonical route fixtures."
+        )
+
+    existing = repo.get_custom_fleet_train(clean_id)
+    if existing is not None and not req.overwrite:
+        raise FleetConflictError(
+            f"Custom train '{clean_id}' already exists. Set overwrite=true to replace it."
+        )
+
+    payload = req.model_dump(mode="json")
+    # Validate station lookup / route assembly upfront before persisting to DynamoDB
+    _custom_route_dict(payload, datetime.now(IST_OFFSET).date())
+
+    repo.save_custom_fleet_train(clean_id, payload)
+    invalidate_fleet_cache()
+    return build_admin_fleet_response(repo)
+
+
+def delete_custom_fleet_train_by_id(repo: JourneyRepository, train_id: str) -> AdminFleetResponse:
+    """Delete a custom train or raise FleetConflictError (409) / FleetNotFoundError (404)."""
+    clean_id = train_id.strip().upper()
+    fixture_routes = {k.upper(): v for k, v in (load_routes_fixture().get("routes", {})).items()}
+    if clean_id in fixture_routes:
+        raise FleetConflictError(f"Canonical fixture train '{clean_id}' cannot be deleted.")
+
+    deleted = repo.delete_custom_fleet_train(clean_id)
+    if not deleted:
+        raise FleetNotFoundError(f"Custom train '{clean_id}' was not found.")
+
+    invalidate_fleet_cache()
     return build_admin_fleet_response(repo)
 
 
@@ -515,26 +624,27 @@ def resolve_custom_fleet_route(
     destination_station: str,
     journey_date: date,
 ) -> dict[str, Any] | None:
-    """Find an Admin-added custom train matching a Passenger journey request."""
+    """Find an Admin-added custom train matching a Passenger journey request using O(1) lookup."""
     clean_train = train_id.strip().upper()
     clean_orig = origin_station.strip().upper()
     clean_dest = destination_station.strip().upper()
 
-    for custom in repo.list_custom_fleet_trains():
-        if str(custom.get("train_id", "")).upper() != clean_train:
-            continue
-        route = _custom_route_dict(custom, journey_date)
-        stops = route["stops"]
-        orig_idx = next((i for i, s in enumerate(stops) if s["station_code"] == clean_orig), None)
-        dest_idx = next((i for i, s in enumerate(stops) if s["station_code"] == clean_dest), None)
-        if orig_idx is not None and dest_idx is not None and orig_idx < dest_idx:
-            sliced_stops = stops[orig_idx : dest_idx + 1]
-            sliced_sections = route["sections"][orig_idx:dest_idx]
-            return {
-                **route,
-                "origin_station": clean_orig,
-                "destination_station": clean_dest,
-                "stops": sliced_stops,
-                "sections": sliced_sections,
-            }
+    custom = repo.get_custom_fleet_train(clean_train)
+    if not custom:
+        return None
+
+    route = _custom_route_dict(custom, journey_date)
+    stops = route["stops"]
+    orig_idx = next((i for i, s in enumerate(stops) if s["station_code"] == clean_orig), None)
+    dest_idx = next((i for i, s in enumerate(stops) if s["station_code"] == clean_dest), None)
+    if orig_idx is not None and dest_idx is not None and orig_idx < dest_idx:
+        sliced_stops = stops[orig_idx : dest_idx + 1]
+        sliced_sections = route["sections"][orig_idx:dest_idx]
+        return {
+            **route,
+            "origin_station": clean_orig,
+            "destination_station": clean_dest,
+            "stops": sliced_stops,
+            "sections": sliced_sections,
+        }
     return None
