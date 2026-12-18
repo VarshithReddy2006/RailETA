@@ -1,19 +1,13 @@
-"""Public FastAPI routes for RAILETA (B7: wired to DynamoDB & domain services).
-
-Note: Until Shashank's ML predictor/propagation modules arrive in B9 (D5),
-``/v1/journeys/plan`` and ``/v1/journeys/{journey_id}/simulate`` use a
-deterministic stubbed baseline propagation helper while calling Trishank's
-real data_provider, scenario_adapter, connection_risk, and alternatives services.
-"""
+"""Public FastAPI routes for RAILETA (B9: integrated with ML/propagation & domain services)."""
 
 from __future__ import annotations
 
-from datetime import date, datetime, timedelta, timezone
+from datetime import date
 from decimal import Decimal
-import importlib.util
 import math
 import os
 from typing import Any
+import importlib.util
 import uuid
 
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -21,24 +15,22 @@ from pydantic import ValidationError
 
 from app.db import JourneyRepository
 from app.schemas import (
-    ArrivalQuantiles,
+    CanonicalUpdate,
     ConnectionAssessment,
     ConnectionInput,
     ExplanationDriver,
     JourneyPlanRequest,
     JourneyPlanResponse,
-    PredictionMethod,
     SimulateRequest,
     SourceProvenance,
-    StationPropagation,
     TrainUpdatesResponse,
     TransferConfigResponse,
 )
-from app.services.data_provider import load_sample_updates
 from app.services import (
     AlternativesError,
     ConnectionRiskError,
     DataProviderError,
+    PropagationError,
     RecordValidationError,
     RouteNotFoundError,
     ScenarioError,
@@ -48,12 +40,13 @@ from app.services import (
     get_route_for_journey,
     get_station_transfer_config,
     get_train_updates,
+    propagate_route,
 )
+from app.services.data_provider import load_sample_updates
 
 router = APIRouter()
 
 _SIMULATED_TTL_SECONDS = 86400
-_STUB_MODEL_VERSION = "stub-baseline-v0.1"
 _VALID_PREDICTOR_MODES = frozenset({"BASELINE", "LIGHTGBM"})
 
 
@@ -178,110 +171,53 @@ def _load_updates_for_route(
         )
 
 
-def _stub_baseline_forecast(
+def _build_drivers(
     *,
-    route: dict[str, Any],
-    initial_delay_minutes: int,
+    anchor_station: str,
+    anchor_delay_minutes: int,
     disruption_factor: float,
+    disrupted_section_count: int,
     provenance: SourceProvenance,
-    warnings: list[str],
-    connection_input: ConnectionInput | None,
-) -> tuple[ArrivalQuantiles, list[StationPropagation], ConnectionAssessment | None, list[Any], list[ExplanationDriver]]:
-    """Stubbed baseline propagation and quantile generator until B9 (D5 ML merge)."""
-    stops = route["stops"]
-    sections: list[StationPropagation] = []
-    cumulative_extra_delay = 0.0
-    total_runtime = 0
-
-    for idx, stop in enumerate(stops):
-        runtime = int(stop.get("section_runtime_minutes") or 0)
-        total_runtime += runtime
-        is_fog = bool(stop.get("is_fog_corridor"))
-        if idx > 0 and disruption_factor > 1.0:
-            fog_multiplier = 1.0 if is_fog else 0.5
-            cumulative_extra_delay += runtime * (disruption_factor - 1.0) * 0.25 * fog_multiplier
-        elif idx > 0 and disruption_factor < 1.0:
-            cumulative_extra_delay -= runtime * (1.0 - disruption_factor) * 0.1
-
-        delay_p50 = max(-15, round(initial_delay_minutes + cumulative_extra_delay))
-        spread_down = max(4, round(4 + total_runtime * 0.02))
-        spread_up = max(7, round(7 + total_runtime * 0.04 * max(1.0, disruption_factor)))
-
-        scheduled_arr: datetime = stop["scheduled_arrival"]
-        predicted_p50 = scheduled_arr + timedelta(minutes=delay_p50)
-        predicted_p10 = min(predicted_p50, scheduled_arr + timedelta(minutes=delay_p50 - spread_down))
-        predicted_p90 = max(predicted_p50, scheduled_arr + timedelta(minutes=delay_p50 + spread_up))
-
-        sections.append(
-            StationPropagation(
-                station_code=stop["station_code"],
-                station_name=stop["station_name"],
-                scheduled_arrival=scheduled_arr,
-                predicted_p10=predicted_p10,
-                predicted_p50=predicted_p50,
-                predicted_p90=predicted_p90,
-                dwell_minutes=int(stop.get("dwell_minutes") or 0),
-                delay_minutes_p50=delay_p50,
-                is_disrupted=bool(idx > 0 and disruption_factor > 1.0 and is_fog),
-                lat=stop.get("lat"),
-                lng=stop.get("lng"),
-                is_major_stop=stop.get("is_major_stop"),
-            )
-        )
-
-    final_stop = sections[-1]
-    arrival = ArrivalQuantiles(
-        scheduled_at=final_stop.scheduled_arrival,
-        p10=final_stop.predicted_p10,
-        p50=final_stop.predicted_p50,
-        p90=final_stop.predicted_p90,
-    )
-
-    connection_assessment: ConnectionAssessment | None = None
-    alternatives = []
-    if connection_input is not None:
-        connection_assessment = evaluate_connection_risk(
-            arrival=arrival,
-            departure_at=connection_input.departure_at,
-            minimum_transfer_minutes=connection_input.minimum_transfer_minutes,
-            transfer_source=connection_input.transfer_source,
-        )
-        alternatives = get_alternatives(
-            arrival=arrival,
-            destination_station=route["destination_station"],
-            minimum_transfer_minutes=connection_input.minimum_transfer_minutes,
-            anchor_date=connection_input.departure_at.astimezone(timezone.utc).date(),
-            exclude_train_id=route["train_id"],
-        )
-
+) -> list[ExplanationDriver]:
     drivers = [
         ExplanationDriver(
             factor="Initial Delay Anchor",
-            impact_label=f"+{initial_delay_minutes} min" if initial_delay_minutes >= 0 else f"{initial_delay_minutes} min",
-            description=f"Anchored to {provenance.type.value.lower()} delay input of {initial_delay_minutes} minutes.",
+            impact_label=(
+                f"+{anchor_delay_minutes} min"
+                if anchor_delay_minutes >= 0
+                else f"{anchor_delay_minutes} min"
+            ),
+            description=(
+                f"Anchored at {anchor_station} using {provenance.type.value.lower()} "
+                f"delay of {anchor_delay_minutes} minutes."
+            ),
         ),
         ExplanationDriver(
             factor="Data Provenance Notice",
             impact_label=provenance.type.value,
             description=(
-                "Forecast uses stubbed baseline propagation from simulated scenario inputs."
+                "Forecast uses Monte Carlo section propagation from simulated scenario inputs."
                 if provenance.type.value == "SIMULATED"
-                else f"Forecast uses {provenance.type.value.lower()} updates ({provenance.freshness.value})."
+                else (
+                    f"Forecast uses {provenance.type.value.lower()} updates "
+                    f"({provenance.freshness.value})."
+                )
             ),
         ),
     ]
     if not math.isclose(disruption_factor, 1.0, rel_tol=1e-6):
-        extra_min = round(cumulative_extra_delay)
         drivers.insert(
             1,
             ExplanationDriver(
                 factor="Corridor Disruption Factor",
-                impact_label=f"{extra_min:+d} min",
-                description=f"Disruption multiplier {disruption_factor:.2f}x adjusted downstream section runtimes.",
+                impact_label=f"{disruption_factor:.2f}x",
+                description=(
+                    f"Disruption multiplier {disruption_factor:.2f}x applied across "
+                    f"{disrupted_section_count} corridor section(s)."
+                ),
             ),
         )
-
-    return arrival, sections, connection_assessment, alternatives, drivers
+    return drivers
 
 
 def _build_plan_response(
@@ -301,13 +237,17 @@ def _build_plan_response(
     route = get_route_for_journey(train_id, origin_station, destination_station, journey_date)
     first_station = route["stops"][0]["station_code"]
 
+    latest_update: CanonicalUpdate | None = None
+    is_stale = False
+
     if scenario_mode == "LIVE":
         updates_resp = _load_updates_for_route(train_id)
         if updates_resp.updates:
-            latest = max(updates_resp.updates, key=lambda u: u.observed_at)
-            effective_delay = latest.delay_minutes
+            latest_update = max(updates_resp.updates, key=lambda u: u.observed_at)
+            effective_delay = latest_update.delay_minutes
             warnings: list[str] = []
             if updates_resp.freshness_status.value == "STALE":
+                is_stale = True
                 warnings.append("STALE_OBSERVATION")
         else:
             effective_delay = 0
@@ -316,23 +256,16 @@ def _build_plan_response(
         provenance = SourceProvenance(
             type=updates_resp.source_type,
             name=updates_resp.source_name,
-            observed_at=(
-                max(updates_resp.updates, key=lambda u: u.observed_at).observed_at
-                if updates_resp.updates
-                else None
-            ),
+            observed_at=latest_update.observed_at if latest_update else None,
             retrieved_at=updates_resp.retrieved_at,
             freshness=updates_resp.freshness_status,
             age_minutes=(
                 round(
-                    (
-                        updates_resp.retrieved_at
-                        - max(updates_resp.updates, key=lambda u: u.observed_at).observed_at
-                    ).total_seconds()
+                    (updates_resp.retrieved_at - latest_update.observed_at).total_seconds()
                     / 60.0,
                     2,
                 )
-                if updates_resp.updates
+                if latest_update
                 else None
             ),
         )
@@ -350,22 +283,50 @@ def _build_plan_response(
             journey_date=journey_date,
             simulate_stale=simulate_stale,
         )
+        latest_update = applied.update
         effective_delay = applied.initial_delay_minutes
         effective_disruption = applied.disruption_factor
+        is_stale = applied.simulate_stale
         provenance = applied.provenance
         warnings = list(applied.warnings)
         is_simulated = True
 
-    _, mode_warnings = _resolve_effective_predictor_mode()
+    effective_mode, mode_warnings = _resolve_effective_predictor_mode()
     warnings.extend(mode_warnings)
 
-    arrival, sections, connection_assessment, alternatives, drivers = _stub_baseline_forecast(
-        route=route,
+    propagation = propagate_route(
+        route,
+        latest_update=latest_update,
         initial_delay_minutes=effective_delay,
         disruption_factor=effective_disruption,
+        is_stale=is_stale,
+        enable_ml=(effective_mode == "LIGHTGBM"),
+    )
+    warnings.extend(propagation.warnings)
+
+    connection_assessment: ConnectionAssessment | None = None
+    alternatives = []
+    if connection_input is not None:
+        connection_assessment = evaluate_connection_risk(
+            arrival=propagation.arrival,
+            departure_at=connection_input.departure_at,
+            minimum_transfer_minutes=connection_input.minimum_transfer_minutes,
+            transfer_source=connection_input.transfer_source,
+        )
+        alternatives = get_alternatives(
+            arrival=propagation.arrival,
+            destination_station=route["destination_station"],
+            minimum_transfer_minutes=connection_input.minimum_transfer_minutes,
+            anchor_date=connection_input.departure_at.astimezone(route["stops"][-1]["scheduled_arrival"].tzinfo).date(),
+            exclude_train_id=route["train_id"],
+        )
+
+    drivers = _build_drivers(
+        anchor_station=propagation.anchor_station,
+        anchor_delay_minutes=propagation.anchor_delay_minutes,
+        disruption_factor=propagation.disruption_factor,
+        disrupted_section_count=propagation.disrupted_section_count,
         provenance=provenance,
-        warnings=warnings,
-        connection_input=connection_input,
     )
 
     response = JourneyPlanResponse(
@@ -376,13 +337,13 @@ def _build_plan_response(
         journey_date=journey_date,
         status="PREDICTED",
         source=provenance,
-        arrival=arrival,
-        sections=sections,
+        arrival=propagation.arrival,
+        sections=propagation.sections,
         connection=connection_assessment,
         alternatives=alternatives,
         drivers=drivers,
-        method=PredictionMethod.BASELINE,
-        model_version=_STUB_MODEL_VERSION,
+        method=propagation.method,
+        model_version=propagation.model_version,
         warnings=_dedupe(warnings),
     )
     return response, is_simulated
@@ -437,6 +398,7 @@ def plan_journey(
     except (
         RecordValidationError,
         ScenarioError,
+        PropagationError,
         ConnectionRiskError,
         AlternativesError,
         DataProviderError,
@@ -521,6 +483,7 @@ def simulate_journey(
     except (
         RecordValidationError,
         ScenarioError,
+        PropagationError,
         ConnectionRiskError,
         AlternativesError,
         DataProviderError,
