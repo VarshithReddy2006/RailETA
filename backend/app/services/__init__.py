@@ -12,12 +12,15 @@ from .data_provider import (
     get_train_updates,
     normalize_update,
 )
+from .propagation import PropagationError, PropagationResult, propagate_route
 from .scenario_adapter import ScenarioApplication, ScenarioError, apply_scenario
 
 __all__ = [
     "AlternativesError",
     "ConnectionRiskError",
     "DataProviderError",
+    "PropagationError",
+    "PropagationResult",
     "RecordValidationError",
     "RouteNotFoundError",
     "ScenarioApplication",
@@ -30,4 +33,5 @@ __all__ = [
     "get_station_transfer_config",
     "get_train_updates",
     "normalize_update",
+    "propagate_route",
 ]
