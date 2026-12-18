@@ -32,11 +32,14 @@ export function ContextBar({ data }: ContextBarProps) {
         </div>
         <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-slate-500">
           <span>Journey Date: {data.journey_date}</span>
+          {data.source.observed_at && (
+            <span className="inline-flex items-center gap-1">
+              <Clock className="h-3.5 w-3.5 text-slate-400" />
+              Observed: <strong className="text-slate-700">{formatLocalDateTime(data.source.observed_at)}</strong>
+            </span>
+          )}
           <span className="inline-flex items-center gap-1">
-            <Clock className="h-3.5 w-3.5 text-slate-400" />
-            Observed: <strong className="text-slate-700">{formatLocalDateTime(data.source.observed_at)}</strong>
-          </span>
-          <span>
+            {!data.source.observed_at && <Clock className="h-3.5 w-3.5 text-slate-400" />}
             Retrieved: <strong className="text-slate-700">{formatLocalDateTime(data.source.retrieved_at)}</strong>
           </span>
           <span>Source: {data.source.name}</span>

@@ -1,7 +1,7 @@
-import { useMemo, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { apiClient } from './api/client';
 import { Navbar } from './components/common/Navbar';
-import { AdminWeatherPage } from './pages/AdminWeatherPage';
+import { AdminControlCenter } from './pages/AdminControlCenter';
 import { DashboardPage } from './pages/DashboardPage';
 import { SetupPage } from './pages/SetupPage';
 import type {
@@ -13,35 +13,48 @@ import type {
 
 const DEFAULT_SCENARIO: ScenarioInput = {
   mode: 'SIMULATED',
-  preset_id: 'winter_fog',
+  preset_id: 'severe_fog',
   initial_delay_minutes: 35,
+  disruption_factor: 1.5,
   simulate_stale: false,
 };
 
+function setUrlJourneyId(journeyId: string | null) {
+  try {
+    const url = new URL(window.location.href);
+    if (journeyId) {
+      url.searchParams.set('journey', journeyId);
+    } else {
+      url.searchParams.delete('journey');
+    }
+    window.history.replaceState({}, '', url.toString());
+  } catch {
+    // Ignore history API restrictions
+  }
+}
+
 export default function App() {
-  const [roleMode, setRoleMode] = useState<'passenger' | 'admin'>('passenger');
+  const initialAdmin =
+    typeof window !== 'undefined' &&
+    (new URLSearchParams(window.location.search).get('mode') === 'admin' ||
+      window.location.pathname.startsWith('/admin'));
+
+  const [roleMode, setRoleMode] = useState<'passenger' | 'admin'>(
+    initialAdmin ? 'admin' : 'passenger'
+  );
   const [view, setView] = useState<'setup' | 'dashboard'>('setup');
   const [activeScenario, setActiveScenario] = useState<ScenarioInput>(DEFAULT_SCENARIO);
 
   const [journeyData, setJourneyData] = useState<JourneyPlanResponse | null>(null);
   const [lastRequest, setLastRequest] = useState<JourneyPlanRequest | null>(null);
   const [isLoading, setIsLoading] = useState(false);
-  const [isApplyingWeather, setIsApplyingWeather] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
-  const corridorMidpoint = useMemo(() => {
-    if (journeyData && journeyData.sections.length > 0) {
-      const mid = journeyData.sections[Math.floor(journeyData.sections.length / 2)];
-      if (mid.lat != null && mid.lng != null) {
-        return {
-          lat: mid.lat,
-          lng: mid.lng,
-          label: `${mid.station_name} (${mid.station_code})`,
-        };
-      }
-    }
-    return { lat: 17.9784, lng: 79.5122, label: 'Central India Corridor' };
-  }, [journeyData]);
+  // Admin Control Center UI state
+  const [adminSearchQuery, setAdminSearchQuery] = useState('');
+  const [isAddTrainOpen, setIsAddTrainOpen] = useState(false);
+  const [threatCount, setThreatCount] = useState(0);
+  const [focusThreatenedSignal, setFocusThreatenedSignal] = useState(0);
 
   const handlePlanJourney = async (payload: JourneyPlanRequest) => {
     setIsLoading(true);
@@ -51,6 +64,7 @@ export default function App() {
       const res = await apiClient.planJourney(payload);
       setJourneyData(res);
       setView('dashboard');
+      setUrlJourneyId(res.journey_id);
     } catch (err) {
       setErrorMessage(err instanceof Error ? err.message : 'Failed to plan journey.');
     } finally {
@@ -58,7 +72,7 @@ export default function App() {
     }
   };
 
-  const handleLookupJourney = async (journeyId: string) => {
+  const handleLookupJourney = useCallback(async (journeyId: string) => {
     setIsLoading(true);
     setErrorMessage(null);
     setRoleMode('passenger');
@@ -66,30 +80,49 @@ export default function App() {
     try {
       const res = await apiClient.getJourney(journeyId);
       setJourneyData(res);
+      setUrlJourneyId(res.journey_id);
     } catch (err) {
       setErrorMessage(err instanceof Error ? err.message : `Could not load journey ${journeyId}.`);
     } finally {
       setIsLoading(false);
     }
-  };
+  }, []);
 
-  const handleApplyAdminWeather = async (scenario: ScenarioInput) => {
-    setActiveScenario(scenario);
-    if (!journeyData) return;
-
-    setIsApplyingWeather(true);
-    setErrorMessage(null);
-    try {
-      const res = await apiClient.simulateJourney(journeyData.journey_id, {
-        preset_id: scenario.preset_id,
-        delay_minutes: scenario.initial_delay_minutes,
-        simulate_stale: scenario.simulate_stale,
+  useEffect(() => {
+    const initialId = new URLSearchParams(window.location.search).get('journey')?.trim();
+    if (initialId) {
+      void handleLookupJourney(initialId);
+    }
+    void apiClient
+      .getAdminWeather()
+      .then((wx) => {
+        setActiveScenario({
+          mode: 'SIMULATED',
+          preset_id: wx.preset_id,
+          initial_delay_minutes: wx.initial_delay_minutes,
+          disruption_factor: wx.disruption_factor,
+          simulate_stale: wx.simulate_stale,
+        });
+      })
+      .catch(() => {
+        // Keep default scenario if backend weather endpoint unavailable
       });
-      setJourneyData(res);
-    } catch (err) {
-      setErrorMessage(err instanceof Error ? err.message : 'Failed to apply weather update.');
-    } finally {
-      setIsApplyingWeather(false);
+  }, [handleLookupJourney]);
+
+  const handleBroadcastFromAdmin = (scenario: ScenarioInput) => {
+    setActiveScenario(scenario);
+    if (journeyData) {
+      void apiClient
+        .simulateJourney(journeyData.journey_id, {
+          preset_id: scenario.preset_id,
+          delay_minutes: scenario.initial_delay_minutes,
+          disruption_factor: scenario.disruption_factor,
+          simulate_stale: scenario.simulate_stale,
+        })
+        .then((updated) => setJourneyData(updated))
+        .catch(() => {
+          // Ignore if active passenger trip isn't on current backend fixture
+        });
     }
   };
 
@@ -121,19 +154,25 @@ export default function App() {
           setErrorMessage(null);
           setRoleMode('passenger');
           setView('setup');
+          setUrlJourneyId(null);
         }}
         showHomeLink={view === 'dashboard'}
+        adminSearchQuery={adminSearchQuery}
+        onAdminSearchChange={setAdminSearchQuery}
+        onOpenAddTrain={() => setIsAddTrainOpen(true)}
+        onToggleThreatFilter={() => setFocusThreatenedSignal((n) => n + 1)}
+        threatCount={threatCount}
       />
 
       <main className="flex-1">
         {roleMode === 'admin' ? (
-          <AdminWeatherPage
-            activeScenario={activeScenario}
-            hasActiveJourney={Boolean(journeyData)}
-            corridorMidpoint={corridorMidpoint}
-            isApplying={isApplyingWeather}
-            onApplyWeather={handleApplyAdminWeather}
-            onSwitchToPassenger={() => setRoleMode('passenger')}
+          <AdminControlCenter
+            searchQuery={adminSearchQuery}
+            isAddTrainOpen={isAddTrainOpen}
+            onCloseAddTrain={() => setIsAddTrainOpen(false)}
+            onThreatCountChange={setThreatCount}
+            onBroadcastToApp={handleBroadcastFromAdmin}
+            focusThreatenedSignal={focusThreatenedSignal}
           />
         ) : view === 'setup' ? (
           <SetupPage

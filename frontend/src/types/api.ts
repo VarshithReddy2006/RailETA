@@ -143,3 +143,97 @@ export interface ErrorEnvelope {
     request_id?: string;
   };
 }
+
+export type PaceStatus = 'FAST' | 'NORMAL' | 'SLOW' | 'FOG_CRAWL';
+
+export interface AdminWeatherConfig {
+  preset_id: ScenarioPresetId;
+  initial_delay_minutes: number;
+  disruption_factor: number;
+  simulate_stale: boolean;
+  weather_summary: string;
+  visibility_km: number;
+  temperature_c: number;
+  updated_at: string;
+}
+
+export interface AdminWeatherUpdateRequest {
+  preset_id: ScenarioPresetId;
+  initial_delay_minutes: number;
+  disruption_factor?: number;
+  simulate_stale?: boolean;
+  weather_summary?: string;
+  visibility_km?: number;
+  temperature_c?: number;
+}
+
+export interface FleetStopInput {
+  station_code: string;
+  station_name: string;
+  lat: number;
+  lng: number;
+  scheduled_arrival_hhmm: string | null;
+  scheduled_departure_hhmm: string | null;
+  day_offset: number;
+  dwell_minutes: number;
+  is_fog_corridor: boolean;
+}
+
+export interface FleetTrainCreateRequest {
+  train_id: string;
+  train_name: string;
+  origin_station: string;
+  destination_station: string;
+  scheduled_speed_kmh: number;
+  initial_delay_minutes: number;
+  starting_progress_pct: number;
+  connection_cutoff_hhmm?: string | null;
+  min_transfer_minutes: number;
+  stops: FleetStopInput[];
+}
+
+export interface FleetTrainStatus {
+  train_id: string;
+  train_name: string;
+  train_type: string;
+  origin_station: string;
+  destination_station: string;
+  route_label: string;
+  current_lat: number;
+  current_lng: number;
+  current_station_code: string;
+  current_station_name: string;
+  next_station_code: string;
+  next_station_name: string;
+  current_segment: string;
+  progress_pct: number;
+  speed_kmh: number;
+  scheduled_speed_kmh: number;
+  speed_delta_pct: number;
+  pace_status: PaceStatus;
+  delay_minutes_p50: number;
+  scheduled_arrival: string;
+  eta_p10: string;
+  eta_p50: string;
+  eta_p90: string;
+  risk_band: RiskBand;
+  is_in_fog_zone: boolean;
+  is_custom: boolean;
+  drivers: ExplanationDriver[];
+  sections: StationPropagation[];
+}
+
+export interface AdminFleetSummary {
+  total_trains: number;
+  moving_slow_count: number;
+  threatened_connections_count: number;
+}
+
+export interface AdminFleetResponse {
+  status: 'OK';
+  source_type: 'SIMULATED';
+  generated_at: string;
+  weather: AdminWeatherConfig;
+  summary: AdminFleetSummary;
+  trains: FleetTrainStatus[];
+}

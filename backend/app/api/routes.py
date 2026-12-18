@@ -44,6 +44,7 @@ from app.services import (
     propagate_route,
 )
 from app.services.data_provider import TimestampOrderError, load_sample_updates
+from app.services.fleet_service import resolve_custom_fleet_route
 
 router = APIRouter()
 logger = logging.getLogger("raileta")
@@ -206,8 +207,23 @@ def _build_plan_response(
     initial_delay_minutes: int | None,
     disruption_factor: float | None,
     simulate_stale: bool,
+    repo: JourneyRepository | None = None,
 ) -> tuple[JourneyPlanResponse, bool]:
-    route = get_route_for_journey(train_id, origin_station, destination_station, journey_date)
+    is_custom_route = False
+    try:
+        route = get_route_for_journey(train_id, origin_station, destination_station, journey_date)
+    except RouteNotFoundError:
+        custom_route = (
+            resolve_custom_fleet_route(
+                repo, train_id, origin_station, destination_station, journey_date
+            )
+            if repo is not None
+            else None
+        )
+        if custom_route is None:
+            raise
+        route = custom_route
+        is_custom_route = True
     first_station = route["stops"][0]["station_code"]
 
     latest_update: CanonicalUpdate | None = None
@@ -251,9 +267,9 @@ def _build_plan_response(
             disruption_factor=disruption_factor,
             preset_id=preset_id,
             station_code=first_station,
-            origin_station=route["origin_station"],
-            destination_station=route["destination_station"],
-            journey_date=journey_date,
+            origin_station=None if is_custom_route else route["origin_station"],
+            destination_station=None if is_custom_route else route["destination_station"],
+            journey_date=None if is_custom_route else journey_date,
             simulate_stale=simulate_stale,
         )
         latest_update = applied.update
@@ -334,11 +350,19 @@ def plan_journey(
     scenario = body.scenario
 
     if scenario is None:
-        scenario_mode = "SIMULATED"
-        preset_id = None
-        delay_arg: int | None = 0
-        disruption_arg: float | None = 1.0
-        simulate_stale = False
+        active_weather = repo.get_corridor_weather()
+        if isinstance(active_weather, dict):
+            scenario_mode = "SIMULATED"
+            preset_id = active_weather.get("preset_id")
+            delay_arg = int(active_weather.get("initial_delay_minutes", 0))
+            disruption_arg = float(active_weather.get("disruption_factor", 1.0))
+            simulate_stale = bool(active_weather.get("simulate_stale", False))
+        else:
+            scenario_mode = "SIMULATED"
+            preset_id = None
+            delay_arg = 0
+            disruption_arg = 1.0
+            simulate_stale = False
     else:
         scenario_mode = scenario.mode
         preset_id = scenario.preset_id
@@ -367,6 +391,7 @@ def plan_journey(
             initial_delay_minutes=delay_arg,
             disruption_factor=disruption_arg,
             simulate_stale=simulate_stale,
+            repo=repo,
         )
     except RouteNotFoundError as exc:
         raise _http_error(404, "ROUTE_NOT_FOUND", str(exc)) from exc
@@ -462,6 +487,7 @@ def simulate_journey(
             initial_delay_minutes=body.delay_minutes,
             disruption_factor=body.disruption_factor,
             simulate_stale=body.simulate_stale,
+            repo=repo,
         )
     except RouteNotFoundError as exc:
         raise _http_error(404, "ROUTE_NOT_FOUND", str(exc)) from exc

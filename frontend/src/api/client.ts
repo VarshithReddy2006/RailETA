@@ -1,8 +1,12 @@
 import { mockApi } from '../mocks/apiMock';
 import type {
+  AdminFleetResponse,
+  AdminWeatherConfig,
+  AdminWeatherUpdateRequest,
   AlertSubscriptionRequest,
   AlertSubscriptionResponse,
   ErrorEnvelope,
+  FleetTrainCreateRequest,
   HealthResponse,
   JourneyPlanRequest,
   JourneyPlanResponse,
@@ -96,6 +100,40 @@ export const apiClient = {
         method: 'POST',
         body: JSON.stringify(payload),
       }
+    );
+  },
+
+  async getAdminFleet(): Promise<AdminFleetResponse> {
+    if (USE_MOCK) return mockApi.getAdminFleet();
+    return requestJson<AdminFleetResponse>('/v1/admin/fleet');
+  },
+
+  async getAdminWeather(): Promise<AdminWeatherConfig> {
+    if (USE_MOCK) return mockApi.getAdminWeather();
+    return requestJson<AdminWeatherConfig>('/v1/admin/weather');
+  },
+
+  async updateAdminWeather(payload: AdminWeatherUpdateRequest): Promise<AdminFleetResponse> {
+    if (USE_MOCK) return mockApi.updateAdminWeather(payload);
+    return requestJson<AdminFleetResponse>('/v1/admin/weather', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  async addCustomFleetTrain(payload: FleetTrainCreateRequest): Promise<AdminFleetResponse> {
+    if (USE_MOCK) return mockApi.addCustomFleetTrain(payload);
+    return requestJson<AdminFleetResponse>('/v1/admin/fleet/trains', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  async deleteCustomFleetTrain(trainId: string): Promise<AdminFleetResponse> {
+    if (USE_MOCK) return mockApi.deleteCustomFleetTrain(trainId);
+    return requestJson<AdminFleetResponse>(
+      `/v1/admin/fleet/trains/${encodeURIComponent(trainId)}`,
+      { method: 'DELETE' }
     );
   },
 };

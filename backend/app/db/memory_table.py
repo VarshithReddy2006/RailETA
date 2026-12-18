@@ -59,6 +59,11 @@ class InMemoryTable:
             item = self.items.get((Key["PK"], Key["SK"]))
             return {"Item": clone_item(item)} if item is not None else {}
 
+    def delete_item(self, *, Key: dict[str, str]) -> dict[str, Any]:
+        with self._lock:
+            self.items.pop((Key["PK"], Key["SK"]), None)
+        return {"ResponseMetadata": {"HTTPStatusCode": 200}}
+
     def query(
         self,
         *,

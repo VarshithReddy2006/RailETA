@@ -489,3 +489,68 @@ class JourneyRepository:
             "latest_prediction": latest_item,
             "alerts": alert_items,
         }
+
+    def save_corridor_weather(self, weather_payload: Any) -> dict[str, Any]:
+        """Persist the active Admin corridor weather broadcast (``CORRIDOR#GLOBAL`` / ``WEATHER``)."""
+        now_iso = normalize_utc_iso()
+        item: dict[str, Any] = {
+            "PK": "CORRIDOR#GLOBAL",
+            "SK": "WEATHER",
+            "entity_type": "CORRIDOR_WEATHER",
+            "updated_at": now_iso,
+            "payload": _to_json_compatible(weather_payload),
+        }
+        self._table.put_item(Item=_to_dynamo_value(item))
+        return item
+
+    def get_corridor_weather(self) -> dict[str, Any] | None:
+        """Load the active Admin corridor weather broadcast, if set."""
+        raw = self._table.get_item(
+            Key={"PK": "CORRIDOR#GLOBAL", "SK": "WEATHER"},
+            ConsistentRead=True,
+        ).get("Item")
+        if not raw:
+            return None
+        parsed = _from_dynamo_value(raw)
+        payload = parsed.get("payload")
+        return payload if isinstance(payload, dict) else None
+
+    def save_custom_fleet_train(self, train_id: str, train_payload: Any) -> dict[str, Any]:
+        """Persist a custom Admin-added train in the simulation fleet."""
+        clean_train = _require_identifier(train_id.upper(), "train_id")
+        now_iso = normalize_utc_iso()
+        item: dict[str, Any] = {
+            "PK": "FLEET#CUSTOM",
+            "SK": f"TRAIN#{clean_train}",
+            "entity_type": "CUSTOM_FLEET_TRAIN",
+            "train_id": clean_train,
+            "updated_at": now_iso,
+            "payload": _to_json_compatible(train_payload),
+        }
+        self._table.put_item(Item=_to_dynamo_value(item))
+        return item
+
+    def list_custom_fleet_trains(self) -> list[dict[str, Any]]:
+        """List all custom Admin-added trains persisted in DynamoDB."""
+        results: list[dict[str, Any]] = []
+        query_kwargs: dict[str, Any] = {
+            "KeyConditionExpression": Key("PK").eq("FLEET#CUSTOM") & Key("SK").begins_with("TRAIN#"),
+            "ConsistentRead": True,
+        }
+        while True:
+            response = self._table.query(**query_kwargs)
+            for item in response.get("Items") or []:
+                parsed = _from_dynamo_value(item)
+                payload = parsed.get("payload")
+                if isinstance(payload, dict):
+                    results.append(payload)
+            last_key = response.get("LastEvaluatedKey")
+            if not last_key:
+                break
+            query_kwargs["ExclusiveStartKey"] = last_key
+        return results
+
+    def delete_custom_fleet_train(self, train_id: str) -> None:
+        """Delete a custom Admin-added train from the simulation fleet."""
+        clean_train = _require_identifier(train_id.upper(), "train_id")
+        self._table.delete_item(Key={"PK": "FLEET#CUSTOM", "SK": f"TRAIN#{clean_train}"})
