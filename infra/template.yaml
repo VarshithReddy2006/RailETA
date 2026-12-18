@@ -1,0 +1,266 @@
+# RAILETA B2. Validate from this directory: sam validate --lint
+#
+# DynamoDB single-table keys (TRD section 9). Only PK and SK are indexed.
+#   JOURNEY#{journey_id} / META
+#   JOURNEY#{journey_id} / PREDICTION#{timestamp}
+#   JOURNEY#{journey_id} / ALERT#{alert_id}
+#   TRAIN#{train_id}     / UPDATE#{observed_at}
+# Optional item attribute `ttl` is unix epoch seconds. Items without it do not expire.
+#
+# Lambda reads DYNAMODB_TABLE, FIXTURES_BUCKET, and ALLOWED_ORIGIN.
+# Do not set AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, or AWS_REGION.
+# B3 owns backend/app/main.py and must expose Mangum as app.main.handler.
+# CORS is applied in the application from ALLOWED_ORIGIN, not on this HTTP API,
+# so browsers do not receive two Access-Control-Allow-Origin headers.
+
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
+Description: >-
+  RAILETA API backbone. HTTP API, Python 3.12 Lambda (FastAPI/Mangum),
+  on-demand DynamoDB single table, private versioned S3 bucket, and
+  CloudWatch log groups. Credentials come from the Lambda execution role only.
+
+Parameters:
+  AllowedOrigin:
+    Type: String
+    Default: "http://localhost:5173"
+    AllowedPattern: '^https?:\/\/[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?(:[0-9]{1,5})?$'
+    ConstraintDescription: Must be an http(s) origin with no path, query, wildcard, or trailing slash.
+    Description: >-
+      Origin passed to the API as ALLOWED_ORIGIN for application CORS.
+      Override with the deployed frontend origin before the public demo. Never use *.
+
+Resources:
+  JourneyTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub "${AWS::StackName}-journeys"
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: PK
+          AttributeType: S
+        - AttributeName: SK
+          AttributeType: S
+      KeySchema:
+        - AttributeName: PK
+          KeyType: HASH
+        - AttributeName: SK
+          KeyType: RANGE
+      # DynamoDB encrypts at rest with an AWS owned key by default. Do not
+      # set SSEType KMS here; that would require a customer key the function cannot use.
+      TimeToLiveSpecification:
+        AttributeName: ttl
+        Enabled: true
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: false
+      Tags:
+        - Key: Project
+          Value: RAILETA
+
+  FixturesBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub "raileta-fixtures-${AWS::AccountId}-${AWS::Region}"
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      VersioningConfiguration:
+        Status: Enabled
+      LifecycleConfiguration:
+        Rules:
+          - Id: ExpireNoncurrentVersions
+            Status: Enabled
+            NoncurrentVersionExpiration:
+              NoncurrentDays: 30
+            AbortIncompleteMultipartUpload:
+              DaysAfterInitiation: 7
+      Tags:
+        - Key: Project
+          Value: RAILETA
+
+  FixturesBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref FixturesBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: "*"
+            Action: "s3:*"
+            Resource:
+              - !GetAtt FixturesBucket.Arn
+              - !Sub "${FixturesBucket.Arn}/*"
+            Condition:
+              Bool:
+                aws:SecureTransport: "false"
+
+  ApiLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${AWS::StackName}-api"
+      RetentionInDays: 14
+      Tags:
+        - Key: Project
+          Value: RAILETA
+
+  ApiFunctionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: RailEtaDataAccess
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: DynamoDbReadWriteThisTable
+                Effect: Allow
+                Action:
+                  - dynamodb:GetItem
+                  - dynamodb:PutItem
+                  - dynamodb:UpdateItem
+                  - dynamodb:Query
+                Resource:
+                  - !GetAtt JourneyTable.Arn
+                  - !Sub "${JourneyTable.Arn}/index/*"
+              - Sid: S3GetObjectsInFixturesBucket
+                Effect: Allow
+                Action:
+                  - s3:GetObject
+                Resource: !Sub "${FixturesBucket.Arn}/*"
+              - Sid: CloudWatchLogsThisFunction
+                Effect: Allow
+                Action:
+                  - logs:CreateLogGroup
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource:
+                  - !GetAtt ApiLogGroup.Arn
+                  - !Sub "${ApiLogGroup.Arn}:*"
+      Tags:
+        - Key: Project
+          Value: RAILETA
+
+  HttpApiAccessLogPolicy:
+    Type: AWS::Logs::ResourcePolicy
+    Properties:
+      PolicyName: !Sub "${AWS::StackName}-http-api-logs"
+      PolicyDocument: !Sub
+        - |
+          {
+            "Version": "2012-10-17",
+            "Statement": [
+              {
+                "Sid": "AllowLogDelivery",
+                "Effect": "Allow",
+                "Principal": {"Service": "delivery.logs.amazonaws.com"},
+                "Action": ["logs:CreateLogStream", "logs:PutLogEvents"],
+                "Resource": "${LogGroupArn}:*",
+                "Condition": {
+                  "StringEquals": {"aws:SourceAccount": "${AccountId}"},
+                  "ArnLike": {"aws:SourceArn": "arn:${Partition}:logs:${Region}:${AccountId}:*"}
+                }
+              }
+            ]
+          }
+        - LogGroupArn: !GetAtt HttpApiAccessLogGroup.Arn
+          AccountId: !Ref AWS::AccountId
+          Partition: !Ref AWS::Partition
+          Region: !Ref AWS::Region
+
+  HttpApi:
+    Type: AWS::Serverless::HttpApi
+    DependsOn: HttpApiAccessLogPolicy
+    Properties:
+      StageName: "$default"
+      Description: RAILETA public HTTP API
+      DefaultRouteSettings:
+        ThrottlingBurstLimit: 50
+        ThrottlingRateLimit: 25
+      AccessLogSettings:
+        DestinationArn: !GetAtt HttpApiAccessLogGroup.Arn
+        Format: '{"requestId":"$context.requestId","routeKey":"$context.routeKey","status":"$context.status","integrationLatency":"$context.integrationLatency"}'
+      Tags:
+        Project: RAILETA
+
+  HttpApiAccessLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/apigateway/${AWS::StackName}-http"
+      RetentionInDays: 14
+      Tags:
+        - Key: Project
+          Value: RAILETA
+
+  ApiFunction:
+    Type: AWS::Serverless::Function
+    DependsOn: ApiLogGroup
+    Properties:
+      FunctionName: !Sub "${AWS::StackName}-api"
+      Description: FastAPI application served by Mangum. Handler contract is app.main.handler.
+      CodeUri: ../backend
+      Handler: app.main.handler
+      Runtime: python3.12
+      Architectures:
+        - x86_64
+      MemorySize: 512
+      Timeout: 29
+      Role: !GetAtt ApiFunctionRole.Arn
+      Environment:
+        Variables:
+          DYNAMODB_TABLE: !Ref JourneyTable
+          FIXTURES_BUCKET: !Ref FixturesBucket
+          ALLOWED_ORIGIN: !Ref AllowedOrigin
+      Events:
+        RootAny:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Method: ANY
+            Path: /
+            PayloadFormatVersion: "2.0"
+        ProxyAny:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Method: ANY
+            Path: /{proxy+}
+            PayloadFormatVersion: "2.0"
+      Tags:
+        Project: RAILETA
+
+Outputs:
+  HttpApiUrl:
+    Description: API Gateway HTTP API base URL ($default stage, no stage suffix).
+    Value: !GetAtt HttpApi.ApiEndpoint
+  DynamoDBTableName:
+    Description: Single-table name. PK and SK are strings.
+    Value: !Ref JourneyTable
+  FixturesBucketName:
+    Description: Private bucket for fixtures and model artefacts.
+    Value: !Ref FixturesBucket
+  LambdaFunctionName:
+    Description: API Lambda function name. Log group is /aws/lambda/<this name>.
+    Value: !Ref ApiFunction
+  LambdaLogGroupName:
+    Description: Lambda CloudWatch log group.
+    Value: !Ref ApiLogGroup
+  ApiAccessLogGroupName:
+    Description: API Gateway access log group. Entries contain request ids only.
+    Value: !Ref HttpApiAccessLogGroup
