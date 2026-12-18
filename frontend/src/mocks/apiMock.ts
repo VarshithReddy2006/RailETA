@@ -332,9 +332,10 @@ export const mockApi = {
 
   async planJourney(req: JourneyPlanRequest): Promise<JourneyPlanResponse> {
     const id = `jr_${Math.random().toString(36).slice(2, 8)}`;
-    const delay = req.scenario?.initial_delay_minutes ?? 35;
-    const preset = req.scenario?.preset_id ?? 'winter_fog';
-    const stale = req.scenario?.simulate_stale ?? false;
+    const corridor = !req.scenario && req.apply_corridor_weather ? loadMockWeather() : null;
+    const delay = req.scenario?.initial_delay_minutes ?? corridor?.initial_delay_minutes ?? 0;
+    const preset = req.scenario?.preset_id ?? corridor?.preset_id ?? 'clear';
+    const stale = req.scenario?.simulate_stale ?? corridor?.simulate_stale ?? false;
     return buildDynamicMockResponse(id, req, delay, preset, stale);
   },
 

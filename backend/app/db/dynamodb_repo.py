@@ -18,6 +18,7 @@ from typing import Any
 
 import boto3
 from boto3.dynamodb.conditions import Key
+from botocore.exceptions import ClientError
 from pydantic import BaseModel
 
 _FORBIDDEN_PII_KEYS = frozenset(
@@ -564,9 +565,15 @@ class JourneyRepository:
         return results
 
     def delete_custom_fleet_train(self, train_id: str) -> bool:
-        """Delete a custom Admin-added train; return True if it existed, False otherwise."""
+        """Atomically delete a custom Admin-added train; return False if absent."""
         clean_train = _require_identifier(train_id.upper(), "train_id")
-        if self.get_custom_fleet_train(clean_train) is None:
-            return False
-        self._table.delete_item(Key={"PK": "FLEET#CUSTOM", "SK": f"TRAIN#{clean_train}"})
-        return True
+        try:
+            self._table.delete_item(
+                Key={"PK": "FLEET#CUSTOM", "SK": f"TRAIN#{clean_train}"},
+                ConditionExpression="attribute_exists(PK)",
+            )
+            return True
+        except ClientError as exc:
+            if exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+                return False
+            raise

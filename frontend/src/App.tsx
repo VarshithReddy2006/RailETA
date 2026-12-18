@@ -12,14 +12,6 @@ import type {
   ScenarioInput,
 } from './types/api';
 
-const DEFAULT_SCENARIO: ScenarioInput = {
-  mode: 'SIMULATED',
-  preset_id: 'clear',
-  initial_delay_minutes: 0,
-  disruption_factor: 1.0,
-  simulate_stale: false,
-};
-
 function setUrlJourneyId(journeyId: string | null) {
   try {
     const url = new URL(window.location.href);
@@ -44,7 +36,7 @@ export default function App() {
     initialAdmin ? 'admin' : 'passenger'
   );
   const [view, setView] = useState<'setup' | 'dashboard'>('setup');
-  const [activeScenario, setActiveScenario] = useState<ScenarioInput>(DEFAULT_SCENARIO);
+  const [activeScenario, setActiveScenario] = useState<ScenarioInput | undefined>(undefined);
 
   const [journeyData, setJourneyData] = useState<JourneyPlanResponse | null>(null);
   const [lastRequest, setLastRequest] = useState<JourneyPlanRequest | null>(null);

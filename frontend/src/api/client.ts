@@ -108,10 +108,17 @@ export const apiClient = {
   },
 
   async planJourney(payload: JourneyPlanRequest): Promise<JourneyPlanResponse> {
-    if (USE_MOCK) return mockApi.planJourney(payload);
+    const requestPayload: JourneyPlanRequest =
+      payload.scenario !== undefined
+        ? payload
+        : {
+            ...payload,
+            apply_corridor_weather: payload.apply_corridor_weather ?? true,
+          };
+    if (USE_MOCK) return mockApi.planJourney(requestPayload);
     return requestJson<JourneyPlanResponse>('/v1/journeys/plan', {
       method: 'POST',
-      body: JSON.stringify(payload),
+      body: JSON.stringify(requestPayload),
     });
   },
 

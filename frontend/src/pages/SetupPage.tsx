@@ -10,7 +10,7 @@ import {
 import type { JourneyPlanRequest, ScenarioInput } from '../types/api';
 
 interface SetupPageProps {
-  activeScenario: ScenarioInput;
+  activeScenario?: ScenarioInput;
   onSubmit: (payload: JourneyPlanRequest) => Promise<void>;
   isLoading: boolean;
   errorMessage: string | null;
@@ -147,7 +147,7 @@ export function SetupPage({ activeScenario, onSubmit, isLoading, errorMessage }:
       destination_station: resolvedDest,
       journey_date: journeyDate,
       connection: connectionPayload,
-      scenario: activeScenario,
+      ...(activeScenario ? { scenario: activeScenario } : { apply_corridor_weather: true }),
     });
   };
 

@@ -21,6 +21,9 @@ from app.schemas import (
     ScenarioPresetId,
 )
 from app.services.fleet_service import (
+    FleetConflictError,
+    FleetNotFoundError,
+    _FLEET_CACHE,
     add_custom_fleet_train,
     build_admin_fleet_response,
     build_weather_config,
@@ -313,12 +316,22 @@ def test_admin_key_auth_enforced_and_non_dev_fail_closed(monkeypatch: pytest.Mon
     valid = client.get("/v1/admin/fleet", headers={"X-Admin-Key": "super-secret-admin-key"})
     assert valid.status_code == 200
 
-    # Unset ADMIN_API_KEY in non-dev mode must reject all admin calls
+    # Unset ADMIN_API_KEY + unset APP_ENV must fail closed (403)
     monkeypatch.delenv("ADMIN_API_KEY", raising=False)
+    monkeypatch.delenv("APP_ENV", raising=False)
+    unset_env = client.get("/v1/admin/fleet")
+    assert unset_env.status_code == 403
+    assert unset_env.json()["error"]["code"] == "ADMIN_AUTH_DISABLED"
+
+    # Unset ADMIN_API_KEY in explicit non-dev mode must reject all admin calls
     monkeypatch.setenv("APP_ENV", "production")
     disabled = client.get("/v1/admin/fleet")
     assert disabled.status_code == 403
     assert disabled.json()["error"]["code"] == "ADMIN_AUTH_DISABLED"
+
+    # Explicit APP_ENV=dev allows local testing when ADMIN_API_KEY is unset
+    monkeypatch.setenv("APP_ENV", "dev")
+    assert client.get("/v1/admin/fleet").status_code == 200
 
 
 def test_corrupted_weather_record_does_not_500_and_logs_warning(
@@ -525,9 +538,11 @@ def test_weather_visibility_preset_consistency_and_fog_crawl() -> None:
 
 
 def test_fleet_cache_and_o1_custom_train_lookup(monkeypatch: pytest.MonkeyPatch) -> None:
-    repo = _repo()
+    table = InMemoryTable("shared-stable-table")
+    repo1 = JourneyRepository(table=table)
+    repo2 = JourneyRepository(table=table)
     add_custom_fleet_train(
-        repo,
+        repo1,
         FleetTrainCreateRequest(
             train_id="17609",
             train_name="Cached Lookup Exp",
@@ -536,23 +551,206 @@ def test_fleet_cache_and_o1_custom_train_lookup(monkeypatch: pytest.MonkeyPatch)
         ),
     )
     invalidate_fleet_cache()
-    first = build_admin_fleet_response(repo)
+    first = build_admin_fleet_response(repo1)
 
-    # Ensure second call hits TTL cache and does not recompute routes
+    # Ensure a fresh JourneyRepository wrapper over the same table hits the bounded cache
     def _fail_if_recomputed(*_args, **_kwargs):
-        raise AssertionError("Expected fleet response to be served from TTL cache")
+        raise AssertionError("Expected fleet response to be served from bounded TTL cache")
 
     monkeypatch.setattr("app.services.fleet_service._evaluate_fleet_train", _fail_if_recomputed)
-    second = build_admin_fleet_response(repo)
+    second = build_admin_fleet_response(repo2)
     assert len(second.trains) == len(first.trains)
+    assert len(_FLEET_CACHE) == 1
+
+    # Verify cache key includes weather fields beyond preset_id/delay/updated_at
+    monkeypatch.undo()
+    fixed_ts = first.weather.updated_at.isoformat()
+    repo1.save_corridor_weather(
+        {
+            "preset_id": "winter_fog",
+            "initial_delay_minutes": 25,
+            "disruption_factor": 1.2,
+            "simulate_stale": False,
+            "weather_summary": "Winter Fog",
+            "visibility_km": 1.4,
+            "temperature_c": 16.0,
+            "updated_at": fixed_ts,
+        }
+    )
+    build_admin_fleet_response(repo1)
+    assert len(_FLEET_CACHE) == 2
+
+    # Changing simulate_stale/visibility_km/temperature_c even with identical updated_at creates a new key
+    repo1.save_corridor_weather(
+        {
+            "preset_id": "winter_fog",
+            "initial_delay_minutes": 25,
+            "disruption_factor": 1.2,
+            "simulate_stale": True,
+            "weather_summary": "Winter Fog Stale",
+            "visibility_km": 1.1,
+            "temperature_c": 12.0,
+            "updated_at": fixed_ts,
+        }
+    )
+    build_admin_fleet_response(repo1)
+    assert len(_FLEET_CACHE) == 3
+
+    # Verify bounded cache caps at <= 8 entries instead of clearing all entries on miss
+    for idx in range(10):
+        repo_x = JourneyRepository(table=InMemoryTable(f"bounded-table-{idx}"))
+        build_admin_fleet_response(repo_x)
+    assert len(_FLEET_CACHE) <= 8
 
     # Verify resolve_custom_fleet_route uses get_custom_fleet_train (O(1)) not list_custom_fleet_trains
     def _fail_list():
         raise AssertionError("Expected O(1) get_custom_fleet_train instead of list scan")
 
-    monkeypatch.setattr(repo, "list_custom_fleet_trains", _fail_list)
-    route = resolve_custom_fleet_route(repo, "17609", "HYB", "TPTY", first.weather.updated_at.date())
+    monkeypatch.setattr(repo1, "list_custom_fleet_trains", _fail_list)
+    route = resolve_custom_fleet_route(repo1, "17609", "HYB", "TPTY", first.weather.updated_at.date())
     assert route is not None
     assert route["train_id"] == "17609"
+
+
+def test_passenger_weather_opt_in_and_explicit_scenario_priority() -> None:
+    from fastapi.testclient import TestClient
+
+    from app.main import app
+
+    client = TestClient(app)
+    update = client.post(
+        "/v1/admin/weather",
+        json={"preset_id": "severe_fog", "initial_delay_minutes": 50, "disruption_factor": 1.6},
+    )
+    assert update.status_code == 200
+
+    # Without apply_corridor_weather flag -> uses default baseline (+0 min)
+    without_flag = client.post(
+        "/v1/journeys/plan",
+        json={
+            "train_id": "12728",
+            "origin_station": "HYB",
+            "destination_station": "VSKP",
+            "journey_date": "2026-12-18",
+        },
+    )
+    assert without_flag.status_code == 200
+    assert JourneyPlanResponse.model_validate(without_flag.json()).drivers[0].impact_label == "+0 min"
+
+    # With apply_corridor_weather=True and no scenario -> uses persisted Admin weather (+50 min)
+    with_flag = client.post(
+        "/v1/journeys/plan",
+        json={
+            "train_id": "12728",
+            "origin_station": "HYB",
+            "destination_station": "VSKP",
+            "journey_date": "2026-12-18",
+            "apply_corridor_weather": True,
+        },
+    )
+    assert with_flag.status_code == 200
+    assert JourneyPlanResponse.model_validate(with_flag.json()).drivers[0].impact_label == "+50 min"
+
+    # Explicit scenario takes priority even if apply_corridor_weather=True
+    explicit = client.post(
+        "/v1/journeys/plan",
+        json={
+            "train_id": "12728",
+            "origin_station": "HYB",
+            "destination_station": "VSKP",
+            "journey_date": "2026-12-18",
+            "apply_corridor_weather": True,
+            "scenario": {"mode": "SIMULATED", "preset_id": "clear", "initial_delay_minutes": 12},
+        },
+    )
+    assert explicit.status_code == 200
+    assert JourneyPlanResponse.model_validate(explicit.json()).drivers[0].impact_label == "+12 min"
+
+
+def test_repeated_delete_uses_atomic_condition_and_returns_404_on_second_call(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from fastapi.testclient import TestClient
+
+    from app.api.routes import get_journey_repository
+    from app.main import app
+
+    client = TestClient(app)
+    created = client.post(
+        "/v1/admin/fleet/trains",
+        json={
+            "train_id": "17610",
+            "train_name": "Atomic Delete Exp",
+            "origin_station": "HYB",
+            "destination_station": "TPTY",
+        },
+    )
+    assert created.status_code == 200
+
+    # Ensure delete_custom_fleet_train does not call get_custom_fleet_train first
+    repo = get_journey_repository()
+    monkeypatch.setattr(
+        repo,
+        "get_custom_fleet_train",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("Should use single conditional delete")),
+    )
+
+    first_del = client.delete("/v1/admin/fleet/trains/17610")
+    assert first_del.status_code == 200
+
+    second_del = client.delete("/v1/admin/fleet/trains/17610")
+    assert second_del.status_code == 404
+    assert second_del.json()["error"]["code"] == "TRAIN_NOT_FOUND"
+
+
+def test_admin_delete_and_create_exception_order_locked() -> None:
+    from fastapi.testclient import TestClient
+
+    from app.main import app
+
+    # Lock invariant: FleetConflictError & FleetNotFoundError subclass ValueError,
+    # yet HTTP routes map them to 409/404 instead of 422.
+    assert issubclass(FleetConflictError, ValueError)
+    assert issubclass(FleetNotFoundError, ValueError)
+
+    client = TestClient(app)
+    assert client.delete("/v1/admin/fleet/trains/12728").status_code == 409
+    assert client.delete("/v1/admin/fleet/trains/88888").status_code == 404
+
+
+def test_admin_audit_log_and_per_ip_rate_limit(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    from fastapi.testclient import TestClient
+
+    from app.main import app
+
+    client = TestClient(app)
+    secret = "audit-secret-key-987"
+    monkeypatch.setenv("ADMIN_API_KEY", secret)
+
+    with caplog.at_level(logging.INFO, logger="raileta.admin"):
+        ok_resp = client.post(
+            "/v1/admin/weather",
+            headers={"X-Admin-Key": secret, "X-Request-ID": "req-audit-check"},
+            json={"preset_id": "clear", "initial_delay_minutes": 0},
+        )
+    assert ok_resp.status_code == 200
+    audit_lines = [r.message for r in caplog.records if "admin_audit" in r.message]
+    assert len(audit_lines) == 1
+    line = audit_lines[0]
+    assert "request_id=req-audit-check" in line
+    assert "route=/v1/admin/weather" in line
+    assert "key_hash=" in line
+    assert secret not in line
+
+    # 5 invalid attempts -> 403, then 6th triggers per-IP 429 rate limit
+    for _ in range(5):
+        resp = client.get("/v1/admin/fleet", headers={"X-Admin-Key": "bad-key"})
+        assert resp.status_code == 403
+
+    limited = client.get("/v1/admin/fleet", headers={"X-Admin-Key": secret})
+    assert limited.status_code == 429
+    assert limited.json()["error"]["code"] == "ADMIN_RATE_LIMITED"
 
 

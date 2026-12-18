@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from datetime import date, datetime, timedelta, timezone
 import json
 import logging
@@ -39,8 +40,9 @@ from app.services.scenario_adapter import apply_scenario
 logger = logging.getLogger("raileta")
 
 _FLEET_CACHE_TTL_SECONDS = 20.0
+_MAX_FLEET_CACHE_ENTRIES = 8
 _FLEET_CACHE_LOCK = threading.Lock()
-_FLEET_CACHE: dict[tuple[Any, ...], tuple[float, AdminFleetResponse]] = {}
+_FLEET_CACHE: OrderedDict[tuple[Any, ...], tuple[float, AdminFleetResponse]] = OrderedDict()
 
 
 class FleetConflictError(ValueError):
@@ -517,17 +519,31 @@ def _evaluate_fleet_train(
 
 
 def build_admin_fleet_response(repo: JourneyRepository) -> AdminFleetResponse:
-    """Assemble the complete Admin Control Center fleet + weather response with a short TTL cache."""
+    """Assemble the complete Admin Control Center fleet + weather response with a bounded TTL cache."""
     weather = get_active_weather(repo)
     custom_trains = repo.list_custom_fleet_trains()
     custom_sig = json.dumps(custom_trains, sort_keys=True, default=str)
-    cache_key = (id(repo), weather.updated_at.isoformat(), weather.preset_id.value, weather.initial_delay_minutes, custom_sig)
+    table_id = getattr(repo, "table_name", None) or type(repo).__name__
+    cache_key = (
+        table_id,
+        weather.preset_id.value,
+        weather.initial_delay_minutes,
+        weather.disruption_factor,
+        weather.simulate_stale,
+        weather.visibility_km,
+        weather.temperature_c,
+        weather.updated_at.isoformat(),
+        custom_sig,
+    )
 
     now_mono = time.monotonic()
     with _FLEET_CACHE_LOCK:
         cached = _FLEET_CACHE.get(cache_key)
-        if cached is not None and (now_mono - cached[0]) < _FLEET_CACHE_TTL_SECONDS:
-            return cached[1]
+        if cached is not None:
+            if (now_mono - cached[0]) < _FLEET_CACHE_TTL_SECONDS:
+                _FLEET_CACHE.move_to_end(cache_key)
+                return cached[1]
+            _FLEET_CACHE.pop(cache_key, None)
 
     today = datetime.now(IST_OFFSET).date()
     fixture_routes = load_routes_fixture().get("routes", {})
@@ -570,8 +586,10 @@ def build_admin_fleet_response(repo: JourneyRepository) -> AdminFleetResponse:
     )
 
     with _FLEET_CACHE_LOCK:
-        _FLEET_CACHE.clear()
         _FLEET_CACHE[cache_key] = (now_mono, response)
+        _FLEET_CACHE.move_to_end(cache_key)
+        while len(_FLEET_CACHE) > _MAX_FLEET_CACHE_ENTRIES:
+            _FLEET_CACHE.popitem(last=False)
 
     return response
 
