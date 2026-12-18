@@ -31,8 +31,11 @@ logger = logging.getLogger("raileta")
 _ORIGIN_RE = re.compile(r"^https?://[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?(?::[0-9]{1,5})?$")
 _REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
 _VERSION_RE = re.compile(r"^[A-Za-z0-9._-]{1,32}$")
+_EMAIL_IN_PATH_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 _DEFAULT_ORIGIN = "http://localhost:5173"
 _REQUEST_ID_HEADER = b"x-request-id"
+MAX_REQUEST_BODY_BYTES = 32_768
+_BODY_METHODS = frozenset({"POST", "PUT", "PATCH"})
 
 
 def _configure_logging() -> None:
@@ -53,6 +56,11 @@ def _safe_token(value: str, limit: int = 200) -> str:
         else:
             cleaned.append("?")
     return "".join(cleaned)
+
+
+def _safe_path(value: str) -> str:
+    """Sanitize logged request paths so email-like strings or control chars never reach logs."""
+    return _safe_token(_EMAIL_IN_PATH_RE.sub("[REDACTED_EMAIL]", value), limit=120)
 
 
 def app_version() -> str:
@@ -110,6 +118,123 @@ def _apigw_request_id(scope: dict) -> str:
     return "-"
 
 
+async def _send_error_envelope(
+    send,
+    *,
+    status_code: int,
+    code: str,
+    message: str,
+    request_id: str | None,
+) -> None:
+    body = json.dumps(
+        {
+            "error": {
+                "code": code,
+                "message": message,
+                "request_id": request_id,
+            }
+        }
+    ).encode("utf-8")
+    await send(
+        {
+            "type": "http.response.start",
+            "status": status_code,
+            "headers": [
+                (b"content-type", b"application/json"),
+                (b"content-length", str(len(body)).encode("ascii")),
+            ],
+        }
+    )
+    await send({"type": "http.response.body", "body": body})
+
+
+class PayloadSizeLimitMiddleware:
+    """Enforce a bounded JSON request body size before Pydantic parsing."""
+
+    def __init__(self, app, max_bytes: int = MAX_REQUEST_BODY_BYTES) -> None:
+        self.app = app
+        self.max_bytes = max_bytes
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        request_id = getattr(scope.get("state"), "request_id", None)
+        headers = {k.lower(): v for k, v in (scope.get("headers") or [])}
+        raw_cl = headers.get(b"content-length")
+        content_length = 0
+        if raw_cl is not None:
+            try:
+                content_length = int(raw_cl.decode("ascii"))
+                if content_length < 0:
+                    raise ValueError("negative")
+            except (UnicodeDecodeError, ValueError):
+                await _send_error_envelope(
+                    send,
+                    status_code=400,
+                    code="BAD_REQUEST",
+                    message="Invalid Content-Length header.",
+                    request_id=request_id,
+                )
+                return
+            if content_length > self.max_bytes:
+                await _send_error_envelope(
+                    send,
+                    status_code=413,
+                    code="PAYLOAD_TOO_LARGE",
+                    message=f"Request body exceeds maximum allowed size of {self.max_bytes} bytes.",
+                    request_id=request_id,
+                )
+                return
+
+        method = str(scope.get("method", "GET")).upper()
+        has_body = (
+            method in _BODY_METHODS
+            or content_length > 0
+            or b"transfer-encoding" in headers
+        )
+        if not has_body:
+            await self.app(scope, receive, send)
+            return
+
+        chunks: list[bytes] = []
+        total_bytes = 0
+        while True:
+            message = await receive()
+            if message["type"] == "http.disconnect":
+                return
+            if message["type"] != "http.request":
+                continue
+            chunk = message.get("body") or b""
+            total_bytes += len(chunk)
+            if total_bytes > self.max_bytes:
+                await _send_error_envelope(
+                    send,
+                    status_code=413,
+                    code="PAYLOAD_TOO_LARGE",
+                    message=f"Request body exceeds maximum allowed size of {self.max_bytes} bytes.",
+                    request_id=request_id,
+                )
+                return
+            if chunk:
+                chunks.append(chunk)
+            if not message.get("more_body", False):
+                break
+
+        buffered = b"".join(chunks)
+        sent = False
+
+        async def replay_receive():
+            nonlocal sent
+            if not sent:
+                sent = True
+                return {"type": "http.request", "body": buffered, "more_body": False}
+            return await receive()
+
+        await self.app(scope, replay_receive, send)
+
+
 class RequestContextMiddleware:
     """Assign a correlation id and log method, path, status, and latency.
 
@@ -142,6 +267,7 @@ class RequestContextMiddleware:
                 status_code = int(message["status"])
                 headers = list(message.get("headers") or [])
                 headers.append((_REQUEST_ID_HEADER, request_id.encode("ascii")))
+                headers.append((b"x-content-type-options", b"nosniff"))
                 message = {**message, "headers": headers}
             await send(message)
 
@@ -153,26 +279,13 @@ class RequestContextMiddleware:
             logger.exception("request_id=%s unhandled exception", request_id)
             if response_started:
                 raise
-            body = json.dumps(
-                {
-                    "error": {
-                        "code": "INTERNAL_ERROR",
-                        "message": "Internal server error.",
-                        "request_id": request_id,
-                    }
-                }
-            ).encode("utf-8")
-            await send_wrapper(
-                {
-                    "type": "http.response.start",
-                    "status": 500,
-                    "headers": [
-                        (b"content-type", b"application/json"),
-                        (b"content-length", str(len(body)).encode("ascii")),
-                    ],
-                }
+            await _send_error_envelope(
+                send_wrapper,
+                status_code=500,
+                code="INTERNAL_ERROR",
+                message="Internal server error.",
+                request_id=request_id,
             )
-            await send({"type": "http.response.body", "body": body})
         finally:
             duration_ms = (time.perf_counter() - start) * 1000
             logger.info(
@@ -180,7 +293,7 @@ class RequestContextMiddleware:
                 request_id,
                 _apigw_request_id(scope),
                 _safe_token(str(scope.get("method", ""))),
-                _safe_token(str(scope.get("path", ""))),
+                _safe_path(str(scope.get("path", ""))),
                 status_code,
                 duration_ms,
             )
@@ -240,7 +353,8 @@ def create_app() -> FastAPI:
     validate_runtime_config()
     origin = allowed_origin()
     app = FastAPI(title="RAILETA", version=app_version())
-    # Added first, so it runs inside the correlation middleware.
+    # Added innermost-first: RequestContext -> CORS -> PayloadSizeLimit -> FastAPI.
+    app.add_middleware(PayloadSizeLimitMiddleware, max_bytes=MAX_REQUEST_BODY_BYTES)
     app.add_middleware(
         CORSMiddleware,
         allow_origins=[origin],

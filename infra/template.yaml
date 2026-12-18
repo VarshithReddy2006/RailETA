@@ -23,12 +23,12 @@ Description: >-
 Parameters:
   AllowedOrigin:
     Type: String
-    Default: "http://localhost:5173"
+    Default: "https://main.d2ltip3dgfto05.amplifyapp.com"
     AllowedPattern: '^https?:\/\/[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?(:[0-9]{1,5})?$'
     ConstraintDescription: Must be an http(s) origin with no path, query, wildcard, or trailing slash.
     Description: >-
       Origin passed to the API as ALLOWED_ORIGIN for application CORS.
-      Override with the deployed frontend origin before the public demo. Never use *.
+      Locked to the deployed Amplify frontend origin. Never use *.
   PredictorMode:
     Type: String
     Default: "BASELINE"
@@ -122,6 +122,15 @@ Resources:
         - Key: Project
           Value: RAILETA
 
+  AlertsTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub "${AWS::StackName}-alerts"
+      DisplayName: "RailETA Alerts"
+      Tags:
+        - Key: Project
+          Value: RAILETA
+
   ApiFunctionRole:
     Type: AWS::IAM::Role
     Properties:
@@ -152,6 +161,11 @@ Resources:
                 Action:
                   - s3:GetObject
                 Resource: !Sub "${FixturesBucket.Arn}/*"
+              - Sid: SnsPublishAlertsTopic
+                Effect: Allow
+                Action:
+                  - sns:Publish
+                Resource: !Ref AlertsTopic
               - Sid: CloudWatchLogsThisFunction
                 Effect: Allow
                 Action:
@@ -236,6 +250,7 @@ Resources:
           FIXTURES_BUCKET: !Ref FixturesBucket
           ALLOWED_ORIGIN: !Ref AllowedOrigin
           PREDICTOR_MODE: !Ref PredictorMode
+          SNS_TOPIC_ARN: !Ref AlertsTopic
       Events:
         RootAny:
           Type: HttpApi
@@ -273,3 +288,6 @@ Outputs:
   ApiAccessLogGroupName:
     Description: API Gateway access log group. Entries contain request ids only.
     Value: !Ref HttpApiAccessLogGroup
+  AlertsTopicArn:
+    Description: Amazon SNS topic ARN for RailETA alert notifications.
+    Value: !Ref AlertsTopic

@@ -6,27 +6,35 @@ from datetime import date, datetime, timezone
 import logging
 import math
 import os
-from typing import Annotated, Any
+from typing import Annotated, Any, Callable
 import importlib.util
 import uuid
 
+import boto3
+from botocore.exceptions import BotoCoreError, ClientError
 from fastapi import APIRouter, Depends, HTTPException, Path, Query
 from pydantic import ValidationError
 
-from app.db import JourneyRepository
+from app.db import JourneyRepository, mask_email
 from app.db.memory_table import InMemoryTable
 from app.schemas import (
+    AlertStatus,
+    AlertSubscriptionRequest,
+    AlertSubscriptionResponse,
+    AlertThreshold,
     CanonicalUpdate,
     ConnectionAssessment,
     ConnectionInput,
     ExplanationDriver,
     JourneyPlanRequest,
     JourneyPlanResponse,
+    RiskBand,
     SimulateRequest,
     SourceProvenance,
     TrainUpdatesResponse,
     TransferConfigResponse,
 )
+from app.schemas.common import STATION_CODE_PATTERN, TRAIN_ID_PATTERN
 from app.services import (
     AlternativesError,
     ConnectionRiskError,
@@ -50,6 +58,8 @@ logger = logging.getLogger("raileta")
 
 # Bounded, '#'-free ids. Format stays loose so unknown ids return 404, not 422.
 JourneyId = Annotated[str, Path(pattern=r"^[A-Za-z0-9_-]{1,64}$")]
+TrainId = Annotated[str, Path(pattern=TRAIN_ID_PATTERN)]
+StationCode = Annotated[str, Path(pattern=STATION_CODE_PATTERN)]
 
 _SIMULATED_TTL_SECONDS = 86400
 _VALID_PREDICTOR_MODES = frozenset({"BASELINE", "LIGHTGBM"})
@@ -85,6 +95,37 @@ def _resolve_effective_predictor_mode() -> tuple[str, list[str]]:
 
 _LOCAL_FALLBACK_TABLE = InMemoryTable()
 _REPO_CACHE: dict[str, JourneyRepository] = {}
+_SNS_CLIENT_CACHE: dict[str, Any] = {}
+
+
+def sns_topic_arn() -> str:
+    """Return configured SNS topic ARN from ``SNS_TOPIC_ARN`` or ``SNS_ALERTS_TOPIC_ARN``."""
+    return (
+        os.environ.get("SNS_TOPIC_ARN", "").strip()
+        or os.environ.get("SNS_ALERTS_TOPIC_ARN", "").strip()
+    )
+
+
+SnsPublishFn = Callable[[str, str], dict[str, Any] | None]
+
+
+def get_sns_publisher() -> SnsPublishFn | None:
+    """Return an SNS publish callable when ``SNS_TOPIC_ARN`` is configured, else ``None``."""
+    topic_arn = sns_topic_arn()
+    if not topic_arn:
+        if os.environ.get("AWS_LAMBDA_FUNCTION_NAME", "").strip():
+            raise RuntimeError("SNS_TOPIC_ARN environment variable is required in AWS Lambda.")
+        return None
+
+    client = _SNS_CLIENT_CACHE.get("default")
+    if client is None:
+        client = boto3.client("sns")
+        _SNS_CLIENT_CACHE["default"] = client
+
+    def _publish(subject: str, message: str) -> dict[str, Any]:
+        return client.publish(TopicArn=topic_arn, Subject=subject, Message=message)
+
+    return _publish
 
 
 def get_journey_repository() -> JourneyRepository:
@@ -487,9 +528,144 @@ def simulate_journey(
     return response
 
 
+def _evaluate_alert_notification(
+    prediction: JourneyPlanResponse,
+    threshold: AlertThreshold,
+) -> tuple[bool, str, str]:
+    """Evaluate threshold against latest prediction and build a PII-free SNS message.
+
+    Designed to be swapped for Trishank's ``alert_logic.py`` once merged.
+    """
+    risk_band = prediction.connection.risk_band if prediction.connection else None
+    if threshold == AlertThreshold.HIGH_RISK:
+        trigger_bands = {RiskBand.HIGH_RISK, RiskBand.DEPARTED}
+    else:
+        trigger_bands = {RiskBand.AT_RISK, RiskBand.HIGH_RISK, RiskBand.DEPARTED}
+
+    triggered = risk_band in trigger_bands if risk_band is not None else False
+    risk_label = risk_band.value if risk_band is not None else "NO_CONNECTION"
+    route_label = f"{prediction.origin_station}->{prediction.destination_station}"
+
+    if triggered:
+        subject = f"[RailETA Alert] Train {prediction.train_id} ({route_label}): {risk_label}"
+        trigger_status = f"THRESHOLD_MET ({threshold.value})"
+    else:
+        subject = f"[RailETA] Alerts Active for Train {prediction.train_id} ({route_label})"
+        trigger_status = f"SUBSCRIPTION_CONFIRMATION (threshold={threshold.value})"
+
+    lines = [
+        "RailETA Journey Alert Notification",
+        f"Journey ID: {prediction.journey_id}",
+        f"Train: {prediction.train_id} ({prediction.origin_station} -> {prediction.destination_station} on {prediction.journey_date})",
+        f"Status: {trigger_status}",
+        f"Connection Risk: {risk_label}",
+        f"Scheduled Arrival (UTC): {prediction.arrival.scheduled_at.isoformat()}",
+        f"Predicted Arrival Window (UTC): P10={prediction.arrival.p10.isoformat()} | P50={prediction.arrival.p50.isoformat()} | P90={prediction.arrival.p90.isoformat()}",
+        f"Data Provenance: {prediction.source.type.value} ({prediction.source.freshness.value})",
+        "Note: Alerts depend on update availability; verify with official railway sources.",
+    ]
+    return triggered, subject[:100], "\n".join(lines)
+
+
+@router.post("/v1/journeys/{journey_id}/alerts", response_model=AlertSubscriptionResponse)
+def subscribe_journey_alert(
+    journey_id: JourneyId,
+    body: AlertSubscriptionRequest,
+    repo: JourneyRepository = Depends(get_journey_repository),
+    sns_publish: SnsPublishFn | None = Depends(get_sns_publisher),
+) -> AlertSubscriptionResponse:
+    """Persist an alert subscription in DynamoDB and publish a notification via Amazon SNS."""
+    try:
+        record = repo.get_journey(journey_id, include_alerts=False)
+    except ValueError as exc:
+        raise _http_error(422, "INVALID_JOURNEY_ID", str(exc)) from exc
+
+    if record is None or record.get("latest_prediction") is None:
+        raise _http_error(404, "JOURNEY_NOT_FOUND", f"Journey '{journey_id}' was not found.")
+
+    latest_payload = record["latest_prediction"].get("payload")
+    try:
+        latest_pred = JourneyPlanResponse.model_validate(latest_payload)
+    except ValidationError as exc:
+        logger.error(
+            "corrupt journey prediction journey_id=%s errors=%d", journey_id, exc.error_count()
+        )
+        raise _http_error(500, "CORRUPT_JOURNEY_RECORD", "Stored journey prediction is invalid.") from exc
+
+    triggered, subject, message = _evaluate_alert_notification(latest_pred, body.threshold)
+    alert_id = f"al_{uuid.uuid4().hex[:12]}"
+    masked_dest = mask_email(body.destination)
+    is_simulated = latest_pred.source.type.value == "SIMULATED"
+    ttl_seconds = _SIMULATED_TTL_SECONDS if is_simulated else None
+
+    sns_message_id: str | None = None
+    if sns_publish is not None:
+        try:
+            publish_resp = sns_publish(subject, message) or {}
+            sns_message_id = publish_resp.get("MessageId")
+        except (ClientError, BotoCoreError) as exc:
+            logger.error(
+                "sns publish failed journey_id=%s alert_id=%s error=%s",
+                journey_id,
+                alert_id,
+                type(exc).__name__,
+            )
+            raise _http_error(
+                502,
+                "SNS_PUBLISH_FAILED",
+                "Could not publish alert notification via Amazon SNS.",
+            ) from exc
+
+        status = AlertStatus.SUBSCRIBED
+        notice = (
+            "Alert triggered and published via Amazon SNS. "
+            if triggered
+            else "Subscription saved and test notification published via Amazon SNS. "
+        ) + "Confirm your SNS subscription email if not already confirmed; verify with official railway sources."
+    else:
+        status = AlertStatus.PENDING_CONFIRMATION
+        notice = (
+            "Alert subscription saved locally (SNS_TOPIC_ARN not configured). "
+            "Alerts depend on update availability; verify with official railway sources."
+        )
+
+    response = AlertSubscriptionResponse(
+        alert_id=alert_id,
+        journey_id=record["journey_id"],
+        status=status,
+        destination=masked_dest,
+        channel=body.channel,
+        threshold=body.threshold,
+        notice=notice,
+    )
+
+    alert_record = {
+        **response.model_dump(mode="json"),
+        "enabled": True,
+        "triggered": triggered,
+        "last_sent_at": datetime.now(timezone.utc).isoformat() if sns_publish is not None else None,
+        "sns_message_id": sns_message_id,
+    }
+    repo.save_alert(
+        record["journey_id"],
+        alert_id,
+        alert_record,
+        ttl_seconds=ttl_seconds,
+        is_simulated=is_simulated,
+    )
+    logger.info(
+        "alert saved journey_id=%s alert_id=%s threshold=%s sns_published=%s",
+        record["journey_id"],
+        alert_id,
+        body.threshold.value,
+        sns_publish is not None,
+    )
+    return response
+
+
 @router.get("/v1/trains/{train_id}/updates", response_model=TrainUpdatesResponse)
 def read_train_updates(
-    train_id: str,
+    train_id: TrainId,
     freshness_threshold_minutes: int | None = Query(default=None, gt=0, le=1440),
 ) -> TrainUpdatesResponse:
     """Return normalized updates and provenance metadata for a train."""
@@ -507,7 +683,7 @@ def read_train_updates(
     response_model=TransferConfigResponse,
 )
 def read_station_transfer_config(
-    station_code: str,
+    station_code: StationCode,
     user_fallback_minutes: int = Query(default=25, ge=0, le=360),
 ) -> TransferConfigResponse:
     """Return validated station transfer config or an honest USER_CONFIGURED fallback."""
