@@ -24,11 +24,19 @@ Parameters:
   AllowedOrigin:
     Type: String
     Default: "http://localhost:5173"
-    AllowedPattern: '^https?:\/\/[A-Za-z0-9._:-]+$'
+    AllowedPattern: '^https?:\/\/[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?(:[0-9]{1,5})?$'
     ConstraintDescription: Must be an http(s) origin with no path, query, wildcard, or trailing slash.
     Description: >-
       Origin passed to the API as ALLOWED_ORIGIN for application CORS.
       Override with the deployed frontend origin before the public demo. Never use *.
+  PredictorMode:
+    Type: String
+    Default: "BASELINE"
+    AllowedValues:
+      - "BASELINE"
+      - "LIGHTGBM"
+    Description: >-
+      Inference mode flag (BASELINE or LIGHTGBM). Keeps Lambda safe from oversized ML packages.
 
 Resources:
   JourneyTable:
@@ -75,6 +83,14 @@ Resources:
               SSEAlgorithm: AES256
       VersioningConfiguration:
         Status: Enabled
+      LifecycleConfiguration:
+        Rules:
+          - Id: ExpireNoncurrentVersions
+            Status: Enabled
+            NoncurrentVersionExpiration:
+              NoncurrentDays: 30
+            AbortIncompleteMultipartUpload:
+              DaysAfterInitiation: 7
       Tags:
         - Key: Project
           Value: RAILETA
@@ -219,6 +235,7 @@ Resources:
           DYNAMODB_TABLE: !Ref JourneyTable
           FIXTURES_BUCKET: !Ref FixturesBucket
           ALLOWED_ORIGIN: !Ref AllowedOrigin
+          PREDICTOR_MODE: !Ref PredictorMode
       Events:
         RootAny:
           Type: HttpApi

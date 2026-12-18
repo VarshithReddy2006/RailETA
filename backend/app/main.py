@@ -6,6 +6,7 @@ Lambda handler for the SAM template: ``app.main.handler``.
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import re
@@ -13,18 +14,21 @@ import sys
 import time
 import uuid
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from mangum import Mangum
 from starlette.datastructures import State
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from app.api.routes import router
 from app.contract import load_openapi_examples
-from app.schemas import HealthResponse
+from app.schemas import ErrorDetail, ErrorEnvelope, HealthResponse
 
 logger = logging.getLogger("raileta")
 
-_ORIGIN_RE = re.compile(r"^https?://[A-Za-z0-9._:-]+$")
+_ORIGIN_RE = re.compile(r"^https?://[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?(?::[0-9]{1,5})?$")
 _REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
 _VERSION_RE = re.compile(r"^[A-Za-z0-9._-]{1,32}$")
 _DEFAULT_ORIGIN = "http://localhost:5173"
@@ -94,6 +98,18 @@ def _request_id_from_scope(scope: dict) -> str:
     return str(uuid.uuid4())
 
 
+def _apigw_request_id(scope: dict) -> str:
+    """API Gateway request id (Mangum puts the event in ``scope['aws.event']``)."""
+    event = scope.get("aws.event")
+    if isinstance(event, dict):
+        context = event.get("requestContext")
+        if isinstance(context, dict):
+            value = context.get("requestId")
+            if isinstance(value, str) and value:
+                return _safe_token(value, 128)
+    return "-"
+
+
 class RequestContextMiddleware:
     """Assign a correlation id and log method, path, status, and latency.
 
@@ -116,11 +132,13 @@ class RequestContextMiddleware:
         state.request_id = request_id
 
         status_code = 500
+        response_started = False
         start = time.perf_counter()
 
         async def send_wrapper(message):
-            nonlocal status_code
+            nonlocal status_code, response_started
             if message["type"] == "http.response.start":
+                response_started = True
                 status_code = int(message["status"])
                 headers = list(message.get("headers") or [])
                 headers.append((_REQUEST_ID_HEADER, request_id.encode("ascii")))
@@ -129,16 +147,86 @@ class RequestContextMiddleware:
 
         try:
             await self.app(scope, receive, send_wrapper)
+        except Exception:
+            # Starlette's error middleware sits outside this one, so answer here
+            # to keep X-Request-ID on 500 responses.
+            logger.exception("request_id=%s unhandled exception", request_id)
+            if response_started:
+                raise
+            body = json.dumps(
+                {
+                    "error": {
+                        "code": "INTERNAL_ERROR",
+                        "message": "Internal server error.",
+                        "request_id": request_id,
+                    }
+                }
+            ).encode("utf-8")
+            await send_wrapper(
+                {
+                    "type": "http.response.start",
+                    "status": 500,
+                    "headers": [
+                        (b"content-type", b"application/json"),
+                        (b"content-length", str(len(body)).encode("ascii")),
+                    ],
+                }
+            )
+            await send({"type": "http.response.body", "body": body})
         finally:
             duration_ms = (time.perf_counter() - start) * 1000
             logger.info(
-                "request_id=%s method=%s path=%s status=%s duration_ms=%.1f",
+                "request_id=%s apigw_request_id=%s method=%s path=%s status=%s duration_ms=%.1f",
                 request_id,
+                _apigw_request_id(scope),
                 _safe_token(str(scope.get("method", ""))),
                 _safe_token(str(scope.get("path", ""))),
                 status_code,
                 duration_ms,
             )
+
+
+def _request_id_from_request(request: Request) -> str | None:
+    return getattr(request.state, "request_id", None)
+
+
+def _register_exception_handlers(app: FastAPI) -> None:
+    @app.exception_handler(RequestValidationError)
+    async def validation_exception_handler(
+        request: Request, exc: RequestValidationError
+    ) -> JSONResponse:
+        errors = exc.errors()
+        first = errors[0] if errors else {}
+        loc = ".".join(str(part) for part in first.get("loc", []) if part != "body")
+        msg = str(first.get("msg") or "Request validation failed.")
+        detail_msg = f"{loc}: {msg}" if loc else msg
+        envelope = ErrorEnvelope(
+            error=ErrorDetail(
+                code="VALIDATION_ERROR",
+                message=detail_msg,
+                request_id=_request_id_from_request(request),
+            )
+        )
+        return JSONResponse(status_code=422, content=envelope.model_dump(mode="json"))
+
+    @app.exception_handler(StarletteHTTPException)
+    async def http_exception_handler(
+        request: Request, exc: StarletteHTTPException
+    ) -> JSONResponse:
+        if isinstance(exc.detail, dict) and "code" in exc.detail and "message" in exc.detail:
+            code = str(exc.detail["code"])
+            message = str(exc.detail["message"])
+        else:
+            code = "NOT_FOUND" if exc.status_code == 404 else "HTTP_ERROR"
+            message = str(exc.detail or f"Request failed with status {exc.status_code}.")
+        envelope = ErrorEnvelope(
+            error=ErrorDetail(
+                code=code,
+                message=message,
+                request_id=_request_id_from_request(request),
+            )
+        )
+        return JSONResponse(status_code=exc.status_code, content=envelope.model_dump(mode="json"))
 
 
 def create_app() -> FastAPI:
@@ -156,6 +244,7 @@ def create_app() -> FastAPI:
         max_age=600,
     )
     app.add_middleware(RequestContextMiddleware)
+    _register_exception_handlers(app)
     app.include_router(router)
 
     @app.get("/health", response_model=HealthResponse)

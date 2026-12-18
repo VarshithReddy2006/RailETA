@@ -3,7 +3,7 @@
   "frozen_date": "2026-12-17",
   "health_response": {
     "status": "ok",
-    "version": "0.1.0",
+    "version": "1.0.0",
     "environment": "local"
   },
   "canonical_update_live_fresh": {

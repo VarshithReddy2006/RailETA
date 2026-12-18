@@ -21,5 +21,7 @@ resolve_s3 = true
 s3_prefix = "raileta"
 confirm_changeset = true
 capabilities = "CAPABILITY_IAM"
-fail_on_empty_changeset = true
-parameter_overrides = "AllowedOrigin=http://localhost:5173"
+fail_on_empty_changeset = false
+# Deployed Amplify origin. For local-only testing, override with
+# --parameter-overrides AllowedOrigin=http://localhost:5173
+parameter_overrides = "AllowedOrigin=https://main.d2ltip3dgfto05.amplifyapp.com"
