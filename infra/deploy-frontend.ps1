@@ -2,11 +2,15 @@
 # Canonical steps: docs/deployment.md
 # Requires AWS CLI v2 credentials for the hackathon account (e.g. -Profile raileta).
 # Does not deploy infra/template.yaml and does not print credentials.
+# Builds against the live AWS API by default (UseMock=false). Pass -UseMock true for a
+# mock-data build. Override the API with -ApiBaseUrl or $env:RAILETA_API_BASE_URL.
 
 param(
     [string]$Profile = $env:AWS_PROFILE,
     [string]$AppId = "d2ltip3dgfto05",
-    [string]$BranchName = "main"
+    [string]$BranchName = "main",
+    [string]$ApiBaseUrl = $(if ($env:RAILETA_API_BASE_URL) { $env:RAILETA_API_BASE_URL } else { "https://3l38hqdeqk.execute-api.ap-southeast-2.amazonaws.com" }),
+    [ValidateSet("true", "false")][string]$UseMock = "false"
 )
 
 $ErrorActionPreference = "Stop"
@@ -54,14 +58,23 @@ if ($LASTEXITCODE -ne 0) {
     throw "AWS credentials are not valid for $Region."
 }
 
+# Assigning $null to an $env: variable removes it, so unset variables are restored as unset.
+$prevApiBaseUrl = $env:VITE_API_BASE_URL
+$prevUseMock = $env:VITE_USE_MOCK
 Push-Location $Frontend
 try {
     if (-not (Test-Path -LiteralPath (Join-Path $Frontend "package-lock.json"))) {
         throw "frontend/package-lock.json is missing. Run npm install in frontend/ and keep the lockfile."
     }
+    $env:VITE_API_BASE_URL = $ApiBaseUrl
+    $env:VITE_USE_MOCK = $UseMock
+    Write-Host "Building frontend with VITE_USE_MOCK=$UseMock and VITE_API_BASE_URL=$ApiBaseUrl"
     Invoke-Checked -File "npm" -CommandArgs @("ci")
+    Invoke-Checked -File "npx" -CommandArgs @("tsc", "--noEmit")
     Invoke-Checked -File "npm" -CommandArgs @("run", "build")
 } finally {
+    $env:VITE_API_BASE_URL = $prevApiBaseUrl
+    $env:VITE_USE_MOCK = $prevUseMock
     Pop-Location
 }
 
@@ -72,9 +85,10 @@ if (-not (Test-Path -LiteralPath $IndexHtml)) {
 
 $zipPath = Join-Path $env:TEMP "raileta-frontend-dist.zip"
 Remove-Item $zipPath -Force -ErrorAction SilentlyContinue
-# bsdtar writes forward-slash zip entries. Windows PowerShell 5.1 Compress-Archive
-# writes backslashes, which break nested paths such as assets/ on Amplify.
-Invoke-Checked -File "tar" -CommandArgs @("-a", "-c", "-f", $zipPath, "-C", $Dist, ".")
+# bsdtar writes forward-slash zip entries. Pass explicit top-level names so entries
+# do not get a leading "./" prefix (which causes 404s on Amplify Hosting).
+$distEntries = @(Get-ChildItem -LiteralPath $Dist -Name)
+Invoke-Checked -File "tar" -CommandArgs (@("-a", "-c", "-f", $zipPath, "-C", $Dist) + $distEntries)
 
 try {
     $dep = Get-AwsJson -CommandArgs @(
