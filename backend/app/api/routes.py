@@ -21,14 +21,12 @@ from app.schemas import (
     AlertStatus,
     AlertSubscriptionRequest,
     AlertSubscriptionResponse,
-    AlertThreshold,
     CanonicalUpdate,
     ConnectionAssessment,
     ConnectionInput,
     ExplanationDriver,
     JourneyPlanRequest,
     JourneyPlanResponse,
-    RiskBand,
     SimulateRequest,
     SourceProvenance,
     TrainUpdatesResponse,
@@ -36,6 +34,7 @@ from app.schemas import (
 )
 from app.schemas.common import STATION_CODE_PATTERN, TRAIN_ID_PATTERN
 from app.services import (
+    AlertLogicError,
     AlternativesError,
     ConnectionRiskError,
     DataProviderError,
@@ -44,6 +43,7 @@ from app.services import (
     RouteNotFoundError,
     ScenarioError,
     apply_scenario,
+    evaluate_and_format_alert,
     evaluate_connection_risk,
     get_alternatives,
     get_route_for_journey,
@@ -563,45 +563,6 @@ def simulate_journey(
     return response
 
 
-def _evaluate_alert_notification(
-    prediction: JourneyPlanResponse,
-    threshold: AlertThreshold,
-) -> tuple[bool, str, str]:
-    """Evaluate threshold against latest prediction and build a PII-free SNS message.
-
-    Designed to be swapped for Trishank's ``alert_logic.py`` once merged.
-    """
-    risk_band = prediction.connection.risk_band if prediction.connection else None
-    if threshold == AlertThreshold.HIGH_RISK:
-        trigger_bands = {RiskBand.HIGH_RISK, RiskBand.DEPARTED}
-    else:
-        trigger_bands = {RiskBand.AT_RISK, RiskBand.HIGH_RISK, RiskBand.DEPARTED}
-
-    triggered = risk_band in trigger_bands if risk_band is not None else False
-    risk_label = risk_band.value if risk_band is not None else "NO_CONNECTION"
-    route_label = f"{prediction.origin_station}->{prediction.destination_station}"
-
-    if triggered:
-        subject = f"[RailETA Alert] Train {prediction.train_id} ({route_label}): {risk_label}"
-        trigger_status = f"THRESHOLD_MET ({threshold.value})"
-    else:
-        subject = f"[RailETA] Alerts Active for Train {prediction.train_id} ({route_label})"
-        trigger_status = f"SUBSCRIPTION_CONFIRMATION (threshold={threshold.value})"
-
-    lines = [
-        "RailETA Journey Alert Notification",
-        f"Journey ID: {prediction.journey_id}",
-        f"Train: {prediction.train_id} ({prediction.origin_station} -> {prediction.destination_station} on {prediction.journey_date})",
-        f"Status: {trigger_status}",
-        f"Connection Risk: {risk_label}",
-        f"Scheduled Arrival (UTC): {prediction.arrival.scheduled_at.isoformat()}",
-        f"Predicted Arrival Window (UTC): P10={prediction.arrival.p10.isoformat()} | P50={prediction.arrival.p50.isoformat()} | P90={prediction.arrival.p90.isoformat()}",
-        f"Data Provenance: {prediction.source.type.value} ({prediction.source.freshness.value})",
-        "Note: Alerts depend on update availability; verify with official railway sources.",
-    ]
-    return triggered, subject[:100], "\n".join(lines)
-
-
 @router.post("/v1/journeys/{journey_id}/alerts", response_model=AlertSubscriptionResponse)
 def subscribe_journey_alert(
     journey_id: JourneyId,
@@ -627,7 +588,14 @@ def subscribe_journey_alert(
         )
         raise _http_error(500, "CORRUPT_JOURNEY_RECORD", "Stored journey prediction is invalid.") from exc
 
-    triggered, subject, message = _evaluate_alert_notification(latest_pred, body.threshold)
+    try:
+        alert_decision = evaluate_and_format_alert(latest_pred, body.threshold)
+    except AlertLogicError as exc:
+        raise _http_error(422, "INVALID_ALERT_REQUEST", str(exc)) from exc
+
+    triggered = alert_decision.should_send
+    subject = alert_decision.subject
+    message = alert_decision.body
     alert_id = f"al_{uuid.uuid4().hex[:12]}"
     masked_dest = mask_email(body.destination)
     is_simulated = latest_pred.source.type.value == "SIMULATED"
@@ -638,7 +606,7 @@ def subscribe_journey_alert(
     if sns_publish is not None:
         # Publish only when the threshold is met. The endpoint is unauthenticated and
         # every publish fans out to all subscribers of the shared topic.
-        if triggered:
+        if triggered and subject is not None and message is not None:
             try:
                 publish_resp = sns_publish(subject, message) or {}
                 sns_message_id = publish_resp.get("MessageId")

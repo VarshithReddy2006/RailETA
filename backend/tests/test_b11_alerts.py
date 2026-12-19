@@ -14,6 +14,7 @@ from app.contract import load_openapi_examples
 from app.db import JourneyRepository
 from app.main import app
 from app.schemas import AlertSubscriptionResponse, ErrorEnvelope, JourneyPlanResponse
+from app.services.alert_logic import ALERT_DISCLAIMER
 from tests.test_b6_dynamodb_repo import FakeDynamoTable
 
 _EXAMPLES = load_openapi_examples()
@@ -62,6 +63,8 @@ def test_subscribe_alert_publishes_to_sns_and_persists_masked_alert(
 
     assert len(published) == 1
     assert planned.journey_id in published[0]["message"]
+    assert "RailETA Connection Risk Alert" in published[0]["message"]
+    assert ALERT_DISCLAIMER in published[0]["message"]
     assert "passenger-demo@example.com" not in published[0]["message"]
     assert len(published[0]["subject"]) <= 100
 
@@ -94,6 +97,34 @@ def test_subscribe_alert_does_not_publish_when_threshold_not_met(
     assert resp.status_code == 200
     assert published == []
     assert "nothing was published" in resp.json()["notice"]
+
+
+def test_subscribe_alert_does_not_publish_for_departed_connection(
+    alert_env: tuple[TestClient, FakeDynamoTable, list[dict[str, str]]],
+) -> None:
+    client, table, published = alert_env
+
+    plan_req = json.loads(json.dumps(_EXAMPLES["journey_plan_request_at_risk"]))
+    plan_req["journey_date"] = "2020-01-01"
+    plan_req["connection"]["departure_at"] = "2020-01-01T00:05:00Z"
+    planned = JourneyPlanResponse.model_validate(
+        client.post("/v1/journeys/plan", json=plan_req).json()
+    )
+    assert planned.connection is not None
+    assert planned.connection.risk_band.value == "DEPARTED"
+
+    resp = client.post(
+        f"/v1/journeys/{planned.journey_id}/alerts",
+        json={"destination": "passenger-demo@example.com", "channel": "EMAIL", "threshold": "AT_RISK"},
+    )
+    assert resp.status_code == 200
+    assert published == []
+    assert "nothing was published" in resp.json()["notice"]
+    alert_id = resp.json()["alert_id"]
+    stored = table.items[(f"JOURNEY#{planned.journey_id}", f"ALERT#{alert_id}")]
+    assert stored["payload"]["triggered"] is False
+    assert stored["payload"]["sns_message_id"] is None
+
 
 def test_subscribe_alert_returns_404_for_missing_journey(
     alert_env: tuple[TestClient, FakeDynamoTable, list[dict[str, str]]],
