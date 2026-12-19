@@ -28,7 +28,6 @@ from app.schemas import (
     ExplanationDriver,
     JourneyPlanRequest,
     JourneyPlanResponse,
-    RiskBand,
     SimulateRequest,
     SourceProvenance,
     TrainUpdatesResponse,
@@ -44,6 +43,7 @@ from app.services import (
     RouteNotFoundError,
     ScenarioError,
     apply_scenario,
+    evaluate_and_format_alert,
     evaluate_connection_risk,
     get_alternatives,
     get_route_for_journey,
@@ -567,39 +567,9 @@ def _evaluate_alert_notification(
     prediction: JourneyPlanResponse,
     threshold: AlertThreshold,
 ) -> tuple[bool, str, str]:
-    """Evaluate threshold against latest prediction and build a PII-free SNS message.
-
-    Designed to be swapped for Trishank's ``alert_logic.py`` once merged.
-    """
-    risk_band = prediction.connection.risk_band if prediction.connection else None
-    if threshold == AlertThreshold.HIGH_RISK:
-        trigger_bands = {RiskBand.HIGH_RISK, RiskBand.DEPARTED}
-    else:
-        trigger_bands = {RiskBand.AT_RISK, RiskBand.HIGH_RISK, RiskBand.DEPARTED}
-
-    triggered = risk_band in trigger_bands if risk_band is not None else False
-    risk_label = risk_band.value if risk_band is not None else "NO_CONNECTION"
-    route_label = f"{prediction.origin_station}->{prediction.destination_station}"
-
-    if triggered:
-        subject = f"[RailETA Alert] Train {prediction.train_id} ({route_label}): {risk_label}"
-        trigger_status = f"THRESHOLD_MET ({threshold.value})"
-    else:
-        subject = f"[RailETA] Alerts Active for Train {prediction.train_id} ({route_label})"
-        trigger_status = f"SUBSCRIPTION_CONFIRMATION (threshold={threshold.value})"
-
-    lines = [
-        "RailETA Journey Alert Notification",
-        f"Journey ID: {prediction.journey_id}",
-        f"Train: {prediction.train_id} ({prediction.origin_station} -> {prediction.destination_station} on {prediction.journey_date})",
-        f"Status: {trigger_status}",
-        f"Connection Risk: {risk_label}",
-        f"Scheduled Arrival (UTC): {prediction.arrival.scheduled_at.isoformat()}",
-        f"Predicted Arrival Window (UTC): P10={prediction.arrival.p10.isoformat()} | P50={prediction.arrival.p50.isoformat()} | P90={prediction.arrival.p90.isoformat()}",
-        f"Data Provenance: {prediction.source.type.value} ({prediction.source.freshness.value})",
-        "Note: Alerts depend on update availability; verify with official railway sources.",
-    ]
-    return triggered, subject[:100], "\n".join(lines)
+    """Evaluate threshold against latest prediction via ``alert_logic.py``."""
+    notif = evaluate_and_format_alert(prediction, threshold=threshold)
+    return notif.should_send, notif.subject or "", notif.body or ""
 
 
 @router.post("/v1/journeys/{journey_id}/alerts", response_model=AlertSubscriptionResponse)
