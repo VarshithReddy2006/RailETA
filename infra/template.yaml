@@ -44,6 +44,14 @@ Parameters:
     Description: >-
       Shared secret required in X-Admin-Key header for /v1/admin/* endpoints.
       Leave empty only to disable admin routes in AWS.
+  SarvamApiKey:
+    Type: String
+    Default: ""
+    NoEcho: true
+    Description: >-
+      Sarvam AI API key for the voice assistant (POST /v1/voice/query). Leave empty to disable
+      the voice route (it then returns 503). Passed to Lambda as SARVAM_API_KEY, so it is visible
+      to anyone who can read the function configuration. Pass it on every deploy.
 
 Resources:
   JourneyTable:
@@ -227,6 +235,11 @@ Resources:
         "ANY /v1/admin/{proxy+}":
           ThrottlingBurstLimit: 10
           ThrottlingRateLimit: 5
+        # Each voice query spends Sarvam credits (speech-to-text, chat, text-to-speech).
+        # HTTP API throttling is per route across all callers, so this caps total spend rate.
+        "POST /v1/voice/query":
+          ThrottlingBurstLimit: 5
+          ThrottlingRateLimit: 2
       AccessLogSettings:
         DestinationArn: !GetAtt HttpApiAccessLogGroup.Arn
         Format: '{"requestId":"$context.requestId","routeKey":"$context.routeKey","status":"$context.status","integrationLatency":"$context.integrationLatency"}'
@@ -264,6 +277,7 @@ Resources:
           PREDICTOR_MODE: !Ref PredictorMode
           SNS_TOPIC_ARN: !Ref AlertsTopic
           ADMIN_API_KEY: !Ref AdminApiKey
+          SARVAM_API_KEY: !Ref SarvamApiKey
       Events:
         RootAny:
           Type: HttpApi
@@ -278,6 +292,13 @@ Resources:
             ApiId: !Ref HttpApi
             Method: ANY
             Path: /v1/admin/{proxy+}
+            PayloadFormatVersion: "2.0"
+        VoiceQuery:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Method: POST
+            Path: /v1/voice/query
             PayloadFormatVersion: "2.0"
         ProxyAny:
           Type: HttpApi

@@ -1,5 +1,5 @@
 import { useState, type FormEvent } from 'react';
-import { Bell, Plus, Search, TrainFront } from 'lucide-react';
+import { Bell, Mic, Plus, Search, TrainFront } from 'lucide-react';
 import { apiClient } from '../../api/client';
 
 interface NavbarProps {
@@ -9,6 +9,8 @@ interface NavbarProps {
   onLookupJourney: (journeyId: string) => void;
   onGoHome: () => void;
   showHomeLink?: boolean;
+  onOpenVoice: () => void;
+  isVoiceActive: boolean;
   adminSearchQuery: string;
   onAdminSearchChange: (q: string) => void;
   onOpenAddTrain: () => void;
@@ -23,6 +25,8 @@ export function Navbar({
   onLookupJourney,
   onGoHome,
   showHomeLink = false,
+  onOpenVoice,
+  isVoiceActive,
   adminSearchQuery,
   onAdminSearchChange,
   onOpenAddTrain,
@@ -136,6 +140,19 @@ export function Navbar({
           </div>
         ) : (
           <div className="flex flex-wrap items-center gap-2.5">
+            <button
+              type="button"
+              onClick={onOpenVoice}
+              aria-pressed={isVoiceActive}
+              className={`px-3 py-1.5 text-xs font-semibold rounded-lg inline-flex items-center gap-1.5 border transition-colors cursor-pointer ${
+                isVoiceActive
+                  ? 'bg-slate-900 text-white border-slate-900'
+                  : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+              }`}
+            >
+              <Mic className="h-3.5 w-3.5" />
+              Voice Assistant
+            </button>
             <form onSubmit={handleLookup} className="flex items-center gap-1.5">
               <div className="relative">
                 <Search className="h-3.5 w-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />

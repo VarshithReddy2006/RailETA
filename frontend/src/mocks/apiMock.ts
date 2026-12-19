@@ -20,6 +20,7 @@ import type {
   RiskBand,
   ScenarioPresetId,
   SimulateRequest,
+  VoiceQueryResponse,
   StationPropagation,
 } from '../types/api';
 
@@ -328,7 +329,22 @@ async function buildDynamicMockResponse(
 }
 
 export const mockApi = {
-  async health(): Promise<HealthResponse> {
+  async voiceQuery(): Promise<VoiceQueryResponse> {
+    await new Promise((r) => setTimeout(r, 900));
+    return {
+      transcript: 'Where is train 12302?',
+      language_code: 'en-IN',
+      intent: 'train_status',
+      answer_text:
+        'Train 12302 was last seen at CNB, running 35 minutes late. (simulated data)',
+      audio_base64: null,
+      audio_mime_type: null,
+      journey_id: null,
+      train_id: '12302',
+      data_source: 'SIMULATED',
+      warnings: ['MOCK_MODE'],
+    };
+  },  async health(): Promise<HealthResponse> {
     return { status: 'ok', version: '0.3.0-india-schedules', environment: 'local-mock' };
   },
 

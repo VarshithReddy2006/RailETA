@@ -11,6 +11,7 @@ import type {
   JourneyPlanRequest,
   JourneyPlanResponse,
   SimulateRequest,
+  VoiceQueryResponse,
 } from '../types/api';
 
 const USE_MOCK = import.meta.env.VITE_USE_MOCK !== 'false';
@@ -152,6 +153,21 @@ export const apiClient = {
     );
   },
 
+  async voiceQuery(
+    audio: Blob,
+    opts: { language?: string; journeyId?: string | null } = {}
+  ): Promise<VoiceQueryResponse> {
+    if (USE_MOCK) return mockApi.voiceQuery();
+    const params = new URLSearchParams();
+    if (opts.language && opts.language !== 'unknown') params.set('language', opts.language);
+    if (opts.journeyId) params.set('journey_id', opts.journeyId);
+    const qs = params.toString();
+    return requestJson<VoiceQueryResponse>(`/v1/voice/query${qs ? `?${qs}` : ''}`, {
+      method: 'POST',
+      body: audio,
+      headers: { 'Content-Type': audio.type || 'audio/webm' },
+    });
+  },
   async getAdminFleet(): Promise<AdminFleetResponse> {
     if (USE_MOCK) return mockApi.getAdminFleet();
     return requestJson<AdminFleetResponse>('/v1/admin/fleet');

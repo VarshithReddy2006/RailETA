@@ -4,6 +4,7 @@ import { Navbar } from './components/common/Navbar';
 import { AdminControlCenter } from './pages/AdminControlCenter';
 import { DashboardPage } from './pages/DashboardPage';
 import { SetupPage } from './pages/SetupPage';
+import { VoicePage } from './pages/VoicePage';
 import type {
   AdminFleetResponse,
   AlertSubscriptionRequest,
@@ -35,7 +36,7 @@ export default function App() {
   const [roleMode, setRoleMode] = useState<'passenger' | 'admin'>(
     initialAdmin ? 'admin' : 'passenger'
   );
-  const [view, setView] = useState<'setup' | 'dashboard'>('setup');
+  const [view, setView] = useState<'setup' | 'dashboard' | 'voice'>('setup');
   const [activeScenario, setActiveScenario] = useState<ScenarioInput | undefined>(undefined);
 
   const [journeyData, setJourneyData] = useState<JourneyPlanResponse | null>(null);
@@ -159,6 +160,12 @@ export default function App() {
           setUrlJourneyId(null);
         }}
         showHomeLink={view === 'dashboard'}
+        onOpenVoice={() => {
+          setErrorMessage(null);
+          setRoleMode('passenger');
+          setView('voice');
+        }}
+        isVoiceActive={view === 'voice' && roleMode === 'passenger'}
         adminSearchQuery={adminSearchQuery}
         onAdminSearchChange={setAdminSearchQuery}
         onOpenAddTrain={() => setIsAddTrainOpen(true)}
@@ -177,6 +184,11 @@ export default function App() {
             onAdminAuthChange={() => setAdminAuthRevision((n) => n + 1)}
             onExitAdmin={() => setRoleMode('passenger')}
             focusThreatenedSignal={focusThreatenedSignal}
+          />
+        ) : view === 'voice' ? (
+          <VoicePage
+            journeyId={journeyData?.journey_id ?? null}
+            onBackToTrip={journeyData ? () => setView('dashboard') : undefined}
           />
         ) : view === 'setup' ? (
           <SetupPage
