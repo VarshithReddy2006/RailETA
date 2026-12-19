@@ -5,7 +5,12 @@ from typing import Literal
 
 from pydantic import Field, field_validator, model_validator
 
-from .common import FrozenSchemaModel, UtcDatetime
+from .common import (
+    FrozenSchemaModel,
+    UtcDatetime,
+    normalize_station_code,
+    normalize_train_id,
+)
 from .enums import PredictionMethod, RiskBand, ScenarioPresetId, TransferSource
 from .update import SourceProvenance
 
@@ -39,15 +44,15 @@ class JourneyPlanRequest(FrozenSchemaModel):
     scenario: ScenarioInput | None = None
     apply_corridor_weather: bool = False
 
-    @field_validator("train_id", "origin_station", "destination_station", mode="before")
+    @field_validator("train_id", mode="before")
     @classmethod
-    def _clean_upper(cls, value: str) -> str:
-        if isinstance(value, str):
-            cleaned = value.strip().upper()
-            if not cleaned:
-                raise ValueError("Station and train identifiers must not be empty.")
-            return cleaned
-        return value
+    def _clean_train_id(cls, value: str) -> str:
+        return normalize_train_id(value)
+
+    @field_validator("origin_station", "destination_station", mode="before")
+    @classmethod
+    def _clean_station_code(cls, value: str) -> str:
+        return normalize_station_code(value)
 
     @model_validator(mode="after")
     def _check_distinct_stations(self) -> "JourneyPlanRequest":

@@ -4,7 +4,12 @@ from typing import Literal
 
 from pydantic import Field, field_validator
 
-from .common import FrozenSchemaModel, UtcDatetime
+from .common import (
+    FrozenSchemaModel,
+    UtcDatetime,
+    normalize_station_code,
+    normalize_train_id,
+)
 from .enums import FreshnessStatus, SourceType, TransferSource
 
 
@@ -22,15 +27,15 @@ class CanonicalUpdate(FrozenSchemaModel):
     retrieved_at: UtcDatetime
     quality_flags: list[str] = Field(default_factory=list)
 
-    @field_validator("train_id", "station_code", mode="before")
+    @field_validator("train_id", mode="before")
     @classmethod
-    def _normalize_codes(cls, value: str) -> str:
-        if isinstance(value, str):
-            cleaned = value.strip().upper()
-            if not cleaned:
-                raise ValueError("Identifier cannot be blank.")
-            return cleaned
-        return value
+    def _normalize_train_id(cls, value: str) -> str:
+        return normalize_train_id(value)
+
+    @field_validator("station_code", mode="before")
+    @classmethod
+    def _normalize_station_code(cls, value: str) -> str:
+        return normalize_station_code(value)
 
 
 class SourceProvenance(FrozenSchemaModel):
