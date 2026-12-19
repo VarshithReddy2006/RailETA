@@ -12,6 +12,8 @@ from decimal import Decimal
 import threading
 from typing import Any
 
+from botocore.exceptions import ClientError
+
 
 def clone_item(value: Any) -> Any:
     if isinstance(value, dict):
@@ -58,6 +60,32 @@ class InMemoryTable:
         with self._lock:
             item = self.items.get((Key["PK"], Key["SK"]))
             return {"Item": clone_item(item)} if item is not None else {}
+
+    def delete_item(
+        self,
+        *,
+        Key: dict[str, str],
+        ConditionExpression: Any | None = None,
+    ) -> dict[str, Any]:
+        with self._lock:
+            key = (Key["PK"], Key["SK"])
+            if ConditionExpression is not None:
+                if ConditionExpression != "attribute_exists(PK)":
+                    raise NotImplementedError(
+                        f"Unsupported ConditionExpression {ConditionExpression!r}"
+                    )
+                if key not in self.items:
+                    raise ClientError(
+                        {
+                            "Error": {
+                                "Code": "ConditionalCheckFailedException",
+                                "Message": "The conditional request failed",
+                            }
+                        },
+                        "DeleteItem",
+                    )
+            self.items.pop(key, None)
+        return {"ResponseMetadata": {"HTTPStatusCode": 200}}
 
     def query(
         self,

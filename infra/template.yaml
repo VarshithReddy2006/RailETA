@@ -37,6 +37,13 @@ Parameters:
       - "LIGHTGBM"
     Description: >-
       Inference mode flag (BASELINE or LIGHTGBM). Keeps Lambda safe from oversized ML packages.
+  AdminApiKey:
+    Type: String
+    Default: ""
+    NoEcho: true
+    Description: >-
+      Shared secret required in X-Admin-Key header for /v1/admin/* endpoints.
+      Leave empty only to disable admin routes in AWS.
 
 Resources:
   JourneyTable:
@@ -152,6 +159,7 @@ Resources:
                   - dynamodb:GetItem
                   - dynamodb:PutItem
                   - dynamodb:UpdateItem
+                  - dynamodb:DeleteItem
                   - dynamodb:Query
                 Resource:
                   - !GetAtt JourneyTable.Arn
@@ -215,6 +223,10 @@ Resources:
       DefaultRouteSettings:
         ThrottlingBurstLimit: 50
         ThrottlingRateLimit: 25
+      RouteSettings:
+        "ANY /v1/admin/{proxy+}":
+          ThrottlingBurstLimit: 10
+          ThrottlingRateLimit: 5
       AccessLogSettings:
         DestinationArn: !GetAtt HttpApiAccessLogGroup.Arn
         Format: '{"requestId":"$context.requestId","routeKey":"$context.routeKey","status":"$context.status","integrationLatency":"$context.integrationLatency"}'
@@ -251,6 +263,7 @@ Resources:
           ALLOWED_ORIGIN: !Ref AllowedOrigin
           PREDICTOR_MODE: !Ref PredictorMode
           SNS_TOPIC_ARN: !Ref AlertsTopic
+          ADMIN_API_KEY: !Ref AdminApiKey
       Events:
         RootAny:
           Type: HttpApi
@@ -258,6 +271,13 @@ Resources:
             ApiId: !Ref HttpApi
             Method: ANY
             Path: /
+            PayloadFormatVersion: "2.0"
+        AdminProxyAny:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Method: ANY
+            Path: /v1/admin/{proxy+}
             PayloadFormatVersion: "2.0"
         ProxyAny:
           Type: HttpApi
