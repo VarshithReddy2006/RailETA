@@ -860,14 +860,13 @@ export function AdminControlCenter({
             <table className="w-full text-left text-xs border-collapse">
               <thead>
                 <tr className="border-b border-slate-200 bg-slate-50/70 text-slate-500">
-                  <th className="py-2.5 px-4 font-semibold">Train</th>
-                  <th className="py-2.5 px-4 font-semibold">Weekday Mask</th>
-                  <th className="py-2.5 px-4 font-semibold">Next Stop</th>
-                  <th className="py-2.5 px-4 font-semibold">Geo-Weather (Location)</th>
-                  <th className="py-2.5 px-4 font-semibold">Speed</th>
-                  <th className="py-2.5 px-4 font-semibold">Congestion / Headway</th>
-                  <th className="py-2.5 px-4 font-semibold">Delay / Next</th>
-                  <th className="py-2.5 px-4 font-semibold text-right">Risk Band</th>
+                  <th className="py-2.5 px-2.5 sm:px-3 font-semibold">Train</th>
+                  <th className="py-2.5 px-2.5 sm:px-3 font-semibold">Next Stop</th>
+                  <th className="py-2.5 px-2.5 sm:px-3 font-semibold">Geo-Weather</th>
+                  <th className="py-2.5 px-2.5 sm:px-3 font-semibold">Speed</th>
+                  <th className="py-2.5 px-2.5 sm:px-3 font-semibold">Headway</th>
+                  <th className="py-2.5 px-2.5 sm:px-3 font-semibold">Delay / Next</th>
+                  <th className="py-2.5 px-2.5 sm:px-3 font-semibold text-right">Risk Band</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100 tabular-nums">
@@ -883,7 +882,7 @@ export function AdminControlCenter({
                         isSelected ? 'bg-amber-50/70' : 'hover:bg-slate-50'
                       }`}
                     >
-                      <td className="py-3 px-4">
+                      <td className="py-2.5 px-2.5 sm:px-3">
                         <div className="font-bold text-slate-900 flex items-center gap-1.5 flex-wrap">
                           <span>{tr.train_id}</span>
                           {tr.is_newly_departed && (
@@ -899,7 +898,7 @@ export function AdminControlCenter({
                           <span className="font-medium text-slate-600">{tr.train_name}</span>
                         </div>
                         <div className="text-[11px] text-slate-500">
-                          {tr.route_label}
+                          {tr.route_label} · <span className="font-medium text-slate-600">{tr.days_label}</span>
                           {tr.has_live_checkin && (
                             <span className="ml-1.5 text-blue-600 font-semibold">
                               · GPS Check-in ({tr.checkin_station_code})
@@ -907,12 +906,13 @@ export function AdminControlCenter({
                           )}
                         </div>
                       </td>
-                      <td className="py-3 px-4 font-medium text-slate-600">{tr.days_label}</td>
-                      <td className="py-3 px-4 text-slate-700">
+                      <td className="py-2.5 px-2.5 sm:px-3 text-slate-700">
                         {tr.next_station_name} ({tr.next_station_code})
                       </td>
-                      <td className="py-3 px-4 text-slate-700">{tr.geo_weather_summary}</td>
-                      <td className="py-3 px-4">
+                      <td className="py-2.5 px-2.5 sm:px-3 text-slate-700 max-w-[180px]">
+                        {tr.geo_weather_summary}
+                      </td>
+                      <td className="py-2.5 px-2.5 sm:px-3 whitespace-nowrap">
                         <span className="font-semibold text-slate-900 mr-1.5">
                           {tr.speed_kmh} km/h
                         </span>
@@ -920,7 +920,7 @@ export function AdminControlCenter({
                           {pace.label}
                         </span>
                       </td>
-                      <td className="py-3 px-4">
+                      <td className="py-2.5 px-2.5 sm:px-3 whitespace-nowrap">
                         {tr.congestion_severity !== 'NONE' ? (
                           <span
                             className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
@@ -937,10 +937,10 @@ export function AdminControlCenter({
                           </span>
                         )}
                       </td>
-                      <td className="py-3 px-4 font-semibold text-slate-800">
+                      <td className="py-2.5 px-2.5 sm:px-3 font-semibold text-slate-800 whitespace-nowrap">
                         {formatSignedMinutes(tr.delay_minutes_p50)} · {tr.eta_next_stop_min}m
                       </td>
-                      <td className="py-3 px-4 text-right">
+                      <td className="py-2.5 px-2.5 sm:px-3 text-right whitespace-nowrap">
                         <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${risk.cls}`}>
                           {risk.label}
                         </span>
@@ -950,7 +950,7 @@ export function AdminControlCenter({
                 })}
                 {filteredNationalTrains.length === 0 && (
                   <tr>
-                    <td colSpan={8} className="py-6 text-center text-slate-500">
+                    <td colSpan={7} className="py-6 text-center text-slate-500">
                       No active trains match your filter for this hour.
                     </td>
                   </tr>
