@@ -219,8 +219,12 @@ def dispatch_helpline_ticket(
     sns_publish=None,
 ) -> HelplineTicketCreateResponse:
     """Create a zero-PII helpline issue ticket in DynamoDB and return a one-time access token."""
-    now_iso = normalize_utc_iso(datetime.now(timezone.utc))
-    ticket_id = f"hlp_{uuid.uuid4().hex[:10]}"
+    now_dt = datetime.now(timezone.utc)
+    now_iso = normalize_utc_iso(now_dt)
+    # Time-ordered microsecond hex prefix lets ScanIndexForward=False return newest tickets
+    # without scanning the entire partition or adding a secondary index.
+    ts_hex = f"{int(now_dt.timestamp() * 1_000_000):014x}"
+    ticket_id = f"hlp_{ts_hex}_{uuid.uuid4().hex[:4]}"
     access_token = secrets.token_urlsafe(24)
     token_hash = hash_ticket_token(access_token)
 

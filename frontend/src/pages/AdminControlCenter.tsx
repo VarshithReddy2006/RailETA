@@ -29,6 +29,7 @@ import type {
   AdminFleetResponse,
   FleetTrainCreateRequest,
   FleetTrainStatus,
+  HealthResponse,
   HelplineTicketAdminResponse,
   HelplineTicketStatus,
   NationalFleetResponse,
@@ -91,6 +92,8 @@ export function AdminControlCenter({
 
   const [isSyncingWeather, setIsSyncingWeather] = useState(false);
   const [broadcastBanner, setBroadcastBanner] = useState<string | null>(null);
+  const [healthStatus, setHealthStatus] = useState<HealthResponse | null>(null);
+  const [healthReachable, setHealthReachable] = useState<boolean>(true);
 
   // Admin Helpline Issue Queue state (filters, pagination, operator note drafts, errors)
   const [helplineTickets, setHelplineTickets] = useState<HelplineTicketAdminResponse[]>([]);
@@ -193,7 +196,7 @@ export function AdminControlCenter({
       setError(null);
       try {
         const simTimeIso = resolveSimTimeIso(timePreset, simOffsetMinutes);
-        const [data, natData] = await Promise.all([
+        const [data, natData, healthRes] = await Promise.all([
           apiClient.getAdminFleet(),
           apiClient.getNationalFleet({
             simTimeIso,
@@ -201,11 +204,22 @@ export function AdminControlCenter({
             search: debouncedSearch || undefined,
             limit: 80,
           }),
+          apiClient
+            .health()
+            .then((res) => {
+              setHealthReachable(true);
+              return res;
+            })
+            .catch(() => {
+              setHealthReachable(false);
+              return null;
+            }),
         ]);
         setNeedsAdminKey(false);
         setAuthError(null);
         setFleet(data);
         setNationalFleet(natData);
+        if (healthRes) setHealthStatus(healthRes);
         onThreatCountChange(natData.summary.threatened_connections_count);
       } catch (err) {
         if (!handleAuthFailure(err)) {
@@ -460,6 +474,47 @@ export function AdminControlCenter({
     () => helplineTickets.filter((t) => t.status === 'OPEN').length,
     [helplineTickets]
   );
+
+  const pipelineStatus = useMemo(() => {
+    if (error || helplineError || !healthReachable) {
+      return {
+        label: 'Degraded',
+        textClass: 'text-amber-700',
+        dotClass: 'bg-amber-500',
+        boxClass: 'border-amber-200 bg-amber-50/70 text-amber-950',
+        subtextClass: 'text-amber-800',
+        detail: error || helplineError || 'Health endpoint unreachable',
+      };
+    }
+    if (apiClient.isMockMode || healthStatus?.environment === 'local-mock') {
+      return {
+        label: 'Mock Demo',
+        textClass: 'text-sky-700',
+        dotClass: 'bg-sky-600',
+        boxClass: 'border-sky-200 bg-sky-50/70 text-sky-950',
+        subtextClass: 'text-sky-800',
+        detail: 'Simulated in-browser API · Mock session',
+      };
+    }
+    if (healthStatus?.status === 'ok') {
+      return {
+        label: `API OK (${healthStatus.environment})`,
+        textClass: 'text-emerald-700',
+        dotClass: 'bg-emerald-600',
+        boxClass: 'border-emerald-200 bg-emerald-50/60 text-emerald-950',
+        subtextClass: 'text-emerald-800',
+        detail: `FastAPI ${healthStatus.version} · ${healthStatus.environment} backend`,
+      };
+    }
+    return {
+      label: 'Checking...',
+      textClass: 'text-slate-600',
+      dotClass: 'bg-slate-400',
+      boxClass: 'border-slate-200 bg-slate-50 text-slate-900',
+      subtextClass: 'text-slate-600',
+      detail: 'Probing backend /health',
+    };
+  }, [error, healthReachable, healthStatus, helplineError]);
 
   const scrollToIssuesSlot = () => {
     document
@@ -757,9 +812,9 @@ export function AdminControlCenter({
 
           <div className="bg-white rounded-2xl border border-slate-200 p-4 shadow-xs flex items-start justify-between">
             <div>
-              <div className="text-xs font-medium text-slate-500">AWS SNS &amp; Issues Slot</div>
-              <div className="text-lg sm:text-xl font-extrabold text-emerald-700 mt-1">
-                Live &amp; Healthy
+              <div className="text-xs font-medium text-slate-500">Backend &amp; Issues Slot</div>
+              <div className={`text-lg sm:text-xl font-extrabold mt-1 ${pipelineStatus.textClass}`}>
+                {pipelineStatus.label}
               </div>
               <button
                 type="button"
@@ -911,13 +966,11 @@ export function AdminControlCenter({
                   </div>
                 )}
 
-                <div className="rounded-xl border border-emerald-200 bg-emerald-50/60 p-3 flex items-start gap-2.5">
-                  <span className="h-2 w-2 rounded-full bg-emerald-600 mt-1.5 shrink-0" />
-                  <div className="text-[11px] text-emerald-950">
-                    <div className="font-bold">AWS Pipeline Connected</div>
-                    <div className="text-emerald-800">
-                      API Gateway · Lambda · DynamoDB · SNS Email Watchdog
-                    </div>
+                <div className={`rounded-xl border p-3 flex items-start gap-2.5 ${pipelineStatus.boxClass}`}>
+                  <span className={`h-2 w-2 rounded-full mt-1.5 shrink-0 ${pipelineStatus.dotClass}`} />
+                  <div className="text-[11px]">
+                    <div className="font-bold">{pipelineStatus.label}</div>
+                    <div className={pipelineStatus.subtextClass}>{pipelineStatus.detail}</div>
                   </div>
                 </div>
 

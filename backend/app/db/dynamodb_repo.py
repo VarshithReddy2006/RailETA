@@ -632,24 +632,32 @@ class JourneyRepository:
         self._table.put_item(Item=_to_dynamo_value(item))
         return _from_dynamo_value(item)
 
-    def get_latest_train_checkin(self, train_id: str) -> dict[str, Any] | None:
-        """Load the latest non-expired check-in for a train."""
+    def list_recent_train_checkins(
+        self, train_id: str, *, limit: int = 10
+    ) -> list[dict[str, Any]]:
+        """Load up to ``limit`` recent non-expired check-ins for a train (newest first)."""
         clean_train = _require_identifier(train_id.upper(), "train_id")
         now_epoch = int(datetime.now(timezone.utc).timestamp())
         response = self._table.query(
             KeyConditionExpression=Key("PK").eq(f"TRAIN#{clean_train}") & Key("SK").begins_with("UPDATE#"),
             ConsistentRead=True,
             ScanIndexForward=False,
-            Limit=5,
+            Limit=max(1, min(25, limit)),
         )
+        results: list[dict[str, Any]] = []
         for item in response.get("Items") or []:
             if self._is_expired(item, now_epoch):
                 continue
             parsed = _from_dynamo_value(item)
             payload = parsed.get("payload")
             if isinstance(payload, dict):
-                return payload
-        return None
+                results.append(payload)
+        return results
+
+    def get_latest_train_checkin(self, train_id: str) -> dict[str, Any] | None:
+        """Load the latest non-expired check-in for a train."""
+        items = self.list_recent_train_checkins(train_id, limit=5)
+        return items[0] if items else None
 
     def save_helpline_ticket(
         self,
@@ -700,16 +708,34 @@ class JourneyRepository:
         limit: int = 20,
         cursor: str | None = None,
     ) -> tuple[list[dict[str, Any]], str | None, int]:
-        """List non-expired helpline tickets filtered by status/category with cursor pagination."""
+        """List non-expired helpline tickets using bounded DynamoDB keyset pagination."""
         now_epoch = int(datetime.now(timezone.utc).timestamp())
-        tickets: list[dict[str, Any]] = []
+        page_size = max(1, min(100, limit))
+        batch_limit = max(page_size * 2, 25)
+        max_scanned_items = 250
+
+        matched: list[tuple[str, dict[str, Any]]] = []
         query_kwargs: dict[str, Any] = {
             "KeyConditionExpression": Key("PK").eq("HELPLINE#TICKETS") & Key("SK").begins_with("TICKET#"),
             "ConsistentRead": True,
+            "ScanIndexForward": False,
+            "Limit": batch_limit,
         }
-        while True:
+        if cursor and cursor.startswith("after:"):
+            after_id = cursor[6:].strip()
+            if after_id:
+                query_kwargs["ExclusiveStartKey"] = {
+                    "PK": "HELPLINE#TICKETS",
+                    "SK": f"TICKET#{after_id}",
+                }
+
+        scanned = 0
+        last_key: dict[str, Any] | None = None
+        while scanned < max_scanned_items and len(matched) <= page_size:
             response = self._table.query(**query_kwargs)
-            for item in response.get("Items") or []:
+            items = response.get("Items") or []
+            for item in items:
+                scanned += 1
                 if self._is_expired(item, now_epoch):
                     continue
                 parsed = _from_dynamo_value(item)
@@ -720,26 +746,26 @@ class JourneyRepository:
                     continue
                 if category and str(payload.get("category") or "").upper() != category.upper():
                     continue
-                tickets.append(payload)
+                matched.append((str(item.get("SK", "")), payload))
+                if len(matched) > page_size:
+                    break
             last_key = response.get("LastEvaluatedKey")
-            if not last_key:
+            if len(matched) > page_size or not last_key:
                 break
             query_kwargs["ExclusiveStartKey"] = last_key
 
-        tickets.sort(key=lambda t: str(t.get("created_at", "")), reverse=True)
-        total = len(tickets)
+        page = [payload for _, payload in matched[:page_size]]
+        next_cursor: str | None = None
+        if len(matched) > page_size and page:
+            last_id = str(page[-1].get("ticket_id") or "")
+            if last_id:
+                next_cursor = f"after:{last_id}"
+        elif last_key and isinstance(last_key.get("SK"), str):
+            raw_sk = last_key["SK"]
+            if raw_sk.startswith("TICKET#"):
+                next_cursor = f"after:{raw_sk[7:]}"
 
-        start = 0
-        if cursor:
-            try:
-                start = max(0, int(cursor))
-            except ValueError:
-                start = 0
-
-        page_size = max(1, min(100, limit))
-        page = tickets[start : start + page_size]
-        next_cursor = str(start + page_size) if (start + page_size) < total else None
-        return page, next_cursor, total
+        return page, next_cursor, len(page) if next_cursor else len(matched)
 
     def update_helpline_ticket_status(
         self,

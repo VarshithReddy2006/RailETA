@@ -517,3 +517,62 @@ def test_national_schedule_ml_consistency_audit() -> None:
     assert audit["non_ascending_stop_times"] == 0
     assert audit["invalid_days_mask_trains"] == 0
     assert audit["fog_corridor_stops"] > 0
+
+
+def test_checkin_single_report_cap_corroborated_median_and_rate_limit() -> None:
+    from datetime import timedelta
+    from app.api.routes import _resolve_crowdsourced_checkin, get_journey_repository
+    from app.main import app
+    from tests.test_b6_dynamodb_repo import FakeDynamoTable
+
+    repo = JourneyRepository(table=FakeDynamoTable("raileta-checkin-corroboration"))
+    now_utc = datetime.now(timezone.utc)
+
+    # 1. Single uncorroborated report of +600m is capped at +120m with warning
+    repo.save_train_checkin(
+        "12728",
+        now_utc - timedelta(minutes=2),
+        {"train_id": "12728", "station_code": "BZA", "delay_minutes": 600, "observed_at": (now_utc - timedelta(minutes=2)).isoformat()},
+    )
+    single_upd, single_warns = _resolve_crowdsourced_checkin(repo, "12728", retrieved_at=now_utc)
+    assert single_upd is not None
+    assert single_upd.delay_minutes == 120
+    assert "PASSENGER_REPORTED_ANCHOR" in single_warns
+    assert "SINGLE_PASSENGER_UNCORROBORATED" in single_warns
+
+    # 2. Adding corroborating reports uses median so one outlier cannot spike delay
+    repo.save_train_checkin(
+        "12728",
+        now_utc - timedelta(minutes=1),
+        {"train_id": "12728", "station_code": "BZA", "delay_minutes": 24, "observed_at": (now_utc - timedelta(minutes=1)).isoformat()},
+    )
+    repo.save_train_checkin(
+        "12728",
+        now_utc,
+        {"train_id": "12728", "station_code": "BZA", "delay_minutes": 28, "observed_at": now_utc.isoformat()},
+    )
+    multi_upd, multi_warns = _resolve_crowdsourced_checkin(repo, "12728", retrieved_at=now_utc)
+    assert multi_upd is not None
+    assert multi_upd.delay_minutes == 28
+    assert "SINGLE_PASSENGER_UNCORROBORATED" not in multi_warns
+
+    # 3. Rate limit blocks >10 check-ins per IP within 10 minutes even with spoofed X-Forwarded-For
+    app.dependency_overrides[get_journey_repository] = lambda: repo
+    try:
+        client = TestClient(app)
+        for i in range(10):
+            r = client.post(
+                "/v1/trains/12728/checkins",
+                json={"station_code": "HYB", "reported_delay_minutes": 15},
+                headers={"X-Forwarded-For": f"198.51.100.{i + 1}"},
+            )
+            assert r.status_code == 200
+        blocked = client.post(
+            "/v1/trains/12728/checkins",
+            json={"station_code": "HYB", "reported_delay_minutes": 15},
+            headers={"X-Forwarded-For": "203.0.113.99"},
+        )
+        assert blocked.status_code == 429
+        assert blocked.json()["error"]["code"] == "CHECKIN_RATE_LIMITED"
+    finally:
+        app.dependency_overrides.clear()

@@ -12,7 +12,7 @@ import boto3
 from fastapi import APIRouter, Depends, Header, Query, Request
 
 from app.api.admin_routes import require_admin_key
-from app.api.routes import _http_error, get_journey_repository
+from app.api.routes import _client_ip, _http_error, get_journey_repository
 from app.db import JourneyRepository
 from app.schemas import (
     HelplineCategory,
@@ -72,20 +72,6 @@ def get_helpline_sns_publisher() -> SnsPublishFn | None:
         return client.publish(TopicArn=topic_arn, Subject=subject, Message=message)
 
     return _publish
-
-
-def _client_ip(request: Request) -> str:
-    """Resolve real caller IP from API Gateway sourceIp (never trusting X-Forwarded-For)."""
-    aws_event = request.scope.get("aws.event")
-    if isinstance(aws_event, dict):
-        src_ip = (
-            aws_event.get("requestContext", {})
-            .get("http", {})
-            .get("sourceIp")
-        )
-        if isinstance(src_ip, str) and src_ip.strip():
-            return src_ip.strip()
-    return request.client.host if request.client and request.client.host else "unknown"
 
 
 def _enforce_rate_limit(ip: str) -> None:

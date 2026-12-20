@@ -220,21 +220,35 @@ def test_ticket_token_ownership_and_atomic_admin_update_preserves_ttl(
     assert polled.status_code == 200
     assert polled.json()["status"] == "RESOLVED"
 
-    # Admin status/category filters & pagination
+    # Admin status/category filters & DynamoDB keyset pagination (sk: cursor)
     res2 = client.post(
         "/v1/helpline/requests",
         json={"category": "GENERAL_SUPPORT", "train_id": "12302", "notes": "Platform help"},
     )
-    assert res2.status_code == 200
+    res3 = client.post(
+        "/v1/helpline/requests",
+        json={"category": "GENERAL_SUPPORT", "train_id": "12728", "notes": "Coach help"},
+    )
+    assert res2.status_code == 200 and res3.status_code == 200
 
-    only_open = client.get(
+    page1 = client.get(
         "/v1/admin/helpline/requests?status=OPEN&limit=1",
         headers={"X-Admin-Key": "helpline-admin-secret"},
     )
-    assert only_open.status_code == 200
-    parsed_open = HelplineTicketListResponse.model_validate(only_open.json())
-    assert len(parsed_open.tickets) == 1
-    assert parsed_open.tickets[0].status == "OPEN"
+    assert page1.status_code == 200
+    parsed_p1 = HelplineTicketListResponse.model_validate(page1.json())
+    assert len(parsed_p1.tickets) == 1
+    assert parsed_p1.tickets[0].status == "OPEN"
+    assert parsed_p1.next_cursor and parsed_p1.next_cursor.startswith("after:hlp_")
+
+    page2 = client.get(
+        f"/v1/admin/helpline/requests?status=OPEN&limit=1&cursor={parsed_p1.next_cursor}",
+        headers={"X-Admin-Key": "helpline-admin-secret"},
+    )
+    assert page2.status_code == 200
+    parsed_p2 = HelplineTicketListResponse.model_validate(page2.json())
+    assert len(parsed_p2.tickets) == 1
+    assert parsed_p2.tickets[0].ticket_id != parsed_p1.tickets[0].ticket_id
 
 
 def test_spoofed_x_forwarded_for_cannot_bypass_rate_limit_and_uses_apigw_source_ip() -> None:

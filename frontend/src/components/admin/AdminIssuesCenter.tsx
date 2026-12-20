@@ -165,7 +165,8 @@ export function AdminIssuesCenter({
                 : 'text-slate-600 hover:text-slate-900'
             }`}
           >
-            Helpline Tickets ({totalMatching})
+            Helpline Tickets ({totalMatching}
+            {hasNextPage ? '+' : ''})
           </button>
           <button
             type="button"
@@ -409,7 +410,8 @@ export function AdminIssuesCenter({
                 Prev
               </button>
               <span className="text-slate-500">
-                Page {pageNumber} · {totalMatching} matching
+                Page {pageNumber} · {totalMatching}
+                {hasNextPage ? '+' : ''} matching
               </span>
               <button
                 type="button"
@@ -431,8 +433,9 @@ export function AdminIssuesCenter({
             <Users className="h-4 w-4 text-indigo-700 shrink-0" />
             <span>
               <strong>CROWDSOURCED (UNVERIFIED):</strong> Recent passenger-submitted station check-ins
-              from the last 90 minutes (delay clamped 0–720 min). Click any train to inspect its map
-              position and fog corridor.
+              from the last 90 minutes (single uncorroborated report capped at +120 min; median used
+              across multiple reports). Click any train to inspect its map position and fog
+              corridor.
             </span>
           </div>
 
