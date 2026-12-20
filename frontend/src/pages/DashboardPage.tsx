@@ -3,6 +3,9 @@ import type {
   AlertSubscriptionRequest,
   AlertSubscriptionResponse,
   JourneyPlanResponse,
+  SimulateRequest,
+  TrainCheckinRequest,
+  TrainCheckinResponse,
 } from '../types/api';
 import { ContextBar } from '../components/dashboard/ContextBar';
 import { CrossingWeatherStrip } from '../components/dashboard/CrossingWeatherStrip';
@@ -12,6 +15,7 @@ import { ConnectionAssessmentCard } from '../components/dashboard/ConnectionAsse
 import { AlternativesCard } from '../components/dashboard/AlternativesCard';
 import { AlertSubscriptionCard } from '../components/dashboard/AlertSubscriptionCard';
 import { LiveCorridorMap } from '../components/dashboard/LiveCorridorMap';
+import { ScenarioCheckinBar } from '../components/dashboard/ScenarioCheckinBar';
 import { DetailsDrawer } from '../components/dashboard/DetailsDrawer';
 
 interface DashboardPageProps {
@@ -21,6 +25,8 @@ interface DashboardPageProps {
   onRetry: () => void;
   onGoHome?: () => void;
   onSubscribeAlert: (payload: AlertSubscriptionRequest) => Promise<AlertSubscriptionResponse>;
+  onSimulate: (payload: SimulateRequest) => Promise<void>;
+  onCheckin: (payload: TrainCheckinRequest) => Promise<TrainCheckinResponse>;
 }
 
 export function DashboardPage({
@@ -30,6 +36,8 @@ export function DashboardPage({
   onRetry,
   onGoHome,
   onSubscribeAlert,
+  onSimulate,
+  onCheckin,
 }: DashboardPageProps) {
   if (isLoading && !data) {
     return (
@@ -125,6 +133,9 @@ export function DashboardPage({
           <LiveCorridorMap data={data} />
         </div>
       </div>
+
+      {/* Interactive What-If Scenario Simulator & Station-Snapped Check-in */}
+      <ScenarioCheckinBar data={data} onSimulate={onSimulate} onCheckin={onCheckin} />
 
       {/* Collapsible Station Crossing Timetable & Delay Drivers */}
       <DetailsDrawer data={data} />

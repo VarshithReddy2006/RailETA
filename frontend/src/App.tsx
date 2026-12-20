@@ -9,6 +9,8 @@ import type {
   AlertSubscriptionRequest,
   JourneyPlanRequest,
   JourneyPlanResponse,
+  SimulateRequest,
+  TrainCheckinRequest,
 } from './types/api';
 
 function setUrlJourneyId(journeyId: string | null) {
@@ -110,6 +112,33 @@ export default function App() {
     return apiClient.subscribeAlert(journeyData.journey_id, payload);
   };
 
+  const handleSimulateJourney = async (payload: SimulateRequest) => {
+    if (!journeyData) return;
+    setErrorMessage(null);
+    try {
+      const updated = await apiClient.simulateJourney(journeyData.journey_id, payload);
+      setJourneyData(updated);
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : 'Failed to simulate scenario.');
+    }
+  };
+
+  const handleTrainCheckin = async (payload: TrainCheckinRequest) => {
+    if (!journeyData) {
+      throw new Error('No active journey for check-in.');
+    }
+    const res = await apiClient.submitTrainCheckin(journeyData.train_id, payload);
+    // Reflect the crowdsourced delay immediately on the active journey prediction
+    const delay = res.reported_delay_minutes;
+    const preset = delay >= 35 ? 'severe_fog' : delay >= 15 ? 'moderate_delay' : 'clear';
+    const updated = await apiClient.simulateJourney(journeyData.journey_id, {
+      preset_id: preset,
+      delay_minutes: delay,
+    });
+    setJourneyData(updated);
+    return res;
+  };
+
   const handleRetry = () => {
     if (journeyData) {
       void handleLookupJourney(journeyData.journey_id);
@@ -185,6 +214,8 @@ export default function App() {
               setUrlJourneyId(null);
             }}
             onSubscribeAlert={handleSubscribeAlert}
+            onSimulate={handleSimulateJourney}
+            onCheckin={handleTrainCheckin}
           />
         )}
       </main>
