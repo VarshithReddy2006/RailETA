@@ -550,7 +550,13 @@ def compare_corridor_fog(body: JourneyCompareRequest) -> JourneyCompareResponse:
     """Rank matching India corridor trains by hourly Open-Meteo crossing-time fog exposure."""
     orig = body.origin_station.strip().upper()
     dest = body.destination_station.strip().upper()
-    ranked = compare_corridor_trains(orig, dest, body.journey_date, limit=body.limit)
+    ranked = compare_corridor_trains(
+        orig,
+        dest,
+        body.journey_date,
+        limit=body.limit,
+        selected_train_id=body.selected_train_id,
+    )
     return JourneyCompareResponse(
         origin_station=orig,
         destination_station=dest,

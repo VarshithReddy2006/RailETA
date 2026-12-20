@@ -411,6 +411,7 @@ export interface JourneyCompareRequest {
   destination_station: string;
   journey_date: string;
   limit?: number;
+  selected_train_id?: string;
 }
 
 export interface TrainFogOption {

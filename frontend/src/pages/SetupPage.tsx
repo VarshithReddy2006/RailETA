@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type FormEvent } from 'react';
+import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import {
   AlertCircle,
   ArrowRight,
@@ -52,6 +52,8 @@ export function SetupPage({ onSubmit, isLoading, errorMessage }: SetupPageProps)
   const [validationError, setValidationError] = useState<string | null>(null);
   const [fogComparison, setFogComparison] = useState<TrainFogOption[]>([]);
   const [isComparing, setIsComparing] = useState(false);
+  const trainIdRef = useRef(trainId);
+  trainIdRef.current = trainId;
 
   useEffect(() => {
     void loadIndiaRailData()
@@ -78,6 +80,7 @@ export function SetupPage({ onSubmit, isLoading, errorMessage }: SetupPageProps)
           destination_station: cleanDest,
           journey_date: journeyDate,
           limit: 6,
+          selected_train_id: trainIdRef.current.trim().toUpperCase() || undefined,
         })
         .then((res) => {
           if (!cancelled) setFogComparison(res.trains);
@@ -349,6 +352,11 @@ export function SetupPage({ onSubmit, isLoading, errorMessage }: SetupPageProps)
                           <span className="inline-flex items-center gap-1 text-[10px] font-extrabold px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 border border-emerald-200">
                             <Sparkles className="h-2.5 w-2.5" />
                             BEST LOW-FOG PICK
+                          </span>
+                        )}
+                        {isSelected && (
+                          <span className="inline-flex items-center text-[10px] font-extrabold px-2 py-0.5 rounded-full bg-slate-900 text-white">
+                            SELECTED
                           </span>
                         )}
                         <span className="text-xs font-bold text-slate-900">

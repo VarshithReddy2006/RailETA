@@ -282,6 +282,24 @@ def test_compare_corridor_trains_and_section_crossing_weather() -> None:
     assert len(parsed_south.trains) >= 1
     assert parsed_south.trains[0].is_best_pick is True
 
+    # Selected train (12728) stays pinned in comparison results even with a small limit
+    pinned_res = client.post(
+        "/v1/journeys/compare",
+        json={
+            "origin_station": "HYB",
+            "destination_station": "VSKP",
+            "journey_date": "2026-12-21",
+            "limit": 4,
+            "selected_train_id": "12728",
+        },
+    )
+    assert pinned_res.status_code == 200
+    parsed_pinned = JourneyCompareResponse.model_validate(pinned_res.json())
+    assert len(parsed_pinned.trains) <= 4
+    assert any(t.train_id == "12728" for t in parsed_pinned.trains)
+    pinned_scores = [t.fog_exposure_score for t in parsed_pinned.trains if t.runs_on_date]
+    assert pinned_scores == sorted(pinned_scores)
+
     # 2. plan_journey enriches sections with crossing-hour visibility/humidity/fog_level
     plan = client.post(
         "/v1/journeys/plan",
