@@ -435,8 +435,8 @@ def _phrase_system_for_kind(kind: str, language: str) -> str:
     if kind == "alternatives":
         return (
             base
-            + " List the alternative train options from 'options' with their departure times. "
-            "Do NOT confuse 'current_train' with the alternative trains."
+            + " List the alternative train options from 'options' with their train_id, train_name, "
+            "and departure times in plain sentences."
         )
     if kind == "catch_up":
         return (

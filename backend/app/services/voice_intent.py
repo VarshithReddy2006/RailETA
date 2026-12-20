@@ -335,8 +335,11 @@ def extract_intent(
     if number is None and name:
         number = resolve_train_name(name)
         unresolved = number is None
+    intent = parsed.intent
+    if intent == "unknown" and number is not None:
+        intent = "train_status"
     return ParsedIntent(
-        intent=parsed.intent,
+        intent=intent,
         train_number=number,
         train_name=name,
         station_name=station_name,
