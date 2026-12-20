@@ -1,0 +1,308 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { AlertCircle, ArrowLeft, Loader2, Mic, Square, Volume2 } from 'lucide-react';
+import { apiClient } from '../api/client';
+import { isRecordingSupported, useVoiceRecorder } from '../hooks/useVoiceRecorder';
+import type { VoiceIntent, VoiceQueryResponse } from '../types/api';
+
+interface VoicePageProps {
+  journeyId: string | null;
+  onBackToTrip?: () => void;
+}
+
+const LANGUAGES: { code: string; label: string }[] = [
+  { code: 'unknown', label: 'Auto-detect' },
+  { code: 'hi-IN', label: 'हिन्दी (Hindi)' },
+  { code: 'en-IN', label: 'English' },
+  { code: 'te-IN', label: 'తెలుగు (Telugu)' },
+  { code: 'ta-IN', label: 'தமிழ் (Tamil)' },
+  { code: 'ml-IN', label: 'മലയാളം (Malayalam)' },
+  { code: 'mr-IN', label: 'मराठी (Marathi)' },
+  { code: 'kn-IN', label: 'ಕನ್ನಡ (Kannada)' },
+  { code: 'bn-IN', label: 'বাংলা (Bengali)' },
+  { code: 'gu-IN', label: 'ગુજરાતી (Gujarati)' },
+  { code: 'pa-IN', label: 'ਪੰਜਾਬੀ (Punjabi)' },
+  { code: 'od-IN', label: 'ଓଡ଼ିଆ (Odia)' },
+];
+
+const EXAMPLES = [
+  'Where is train 12302?',
+  'ट्रेन 12302 कितनी लेट है?',
+  'Will I miss my connection?',
+  'Where can I catch up with my train?',
+  'నా కనెక్షన్ అందుతుందా?',
+  'வேறு ரயில் இருக்கிறதா?',
+];
+
+const INTENT_LABELS: Record<VoiceIntent, string> = {
+  train_status: 'Train status',
+  train_delay: 'Train delay',
+  connection_risk: 'Connection risk',
+  alternatives: 'Alternatives',
+  catch_up: 'Catch up',
+  unknown: 'Not understood',
+};
+
+const WARNING_TEXT: Record<string, string> = {
+  NO_VOICE_FOR_LANGUAGE: 'Spoken replies are not available in this language yet. Showing text only.',
+  TTS_UNAVAILABLE: 'The voice reply could not be generated. Showing text only.',
+  MOCK_MODE: 'Demo mode: this is a sample answer, not your recording.',
+};
+
+type Phase = 'idle' | 'listening' | 'thinking' | 'speaking';
+
+interface Turn {
+  id: number;
+  response?: VoiceQueryResponse;
+  error?: string;
+}
+
+function playAudio(response: VoiceQueryResponse, ref: { current: HTMLAudioElement | null }): Promise<void> {
+  if (!response.audio_base64) return Promise.resolve();
+  ref.current?.pause();
+  const audio = new Audio(`data:${response.audio_mime_type ?? 'audio/wav'};base64,${response.audio_base64}`);
+  ref.current = audio;
+  return new Promise((resolve) => {
+    audio.onended = () => resolve();
+    audio.onerror = () => resolve();
+    // Autoplay can be blocked after a network wait (notably iOS Safari); the replay button covers that.
+    audio.play().catch(() => resolve());
+  });
+}
+
+export function VoicePage({ journeyId, onBackToTrip }: VoicePageProps) {
+  const [language, setLanguage] = useState('unknown');
+  const [phase, setPhase] = useState<Phase>('idle');
+  const [turns, setTurns] = useState<Turn[]>([]);
+  const [awaiting, setAwaiting] = useState<'missed_station' | null>(null);
+  const audioRef = useRef<HTMLAudioElement | null>(null);
+  const mountedRef = useRef(true);
+  const nextId = useRef(1);
+  const languageRef = useRef(language);
+  languageRef.current = language;
+  const journeyRef = useRef(journeyId);
+  journeyRef.current = journeyId;
+  const awaitingRef = useRef<'missed_station' | null>(awaiting);
+  awaitingRef.current = awaiting;
+
+  const handleRecorded = useCallback(async (blob: Blob) => {
+    const id = nextId.current++;
+    setPhase('thinking');
+    try {
+      const response = await apiClient.voiceQuery(blob, {
+        language: languageRef.current,
+        journeyId: journeyRef.current,
+        pendingIntent: awaitingRef.current === 'missed_station' ? 'catch_up' : null,
+      });
+      if (!mountedRef.current) return;
+      setAwaiting(response.awaiting ?? null);
+      setTurns((t) => [...t, { id, response }]);
+      setPhase('speaking');
+      await playAudio(response, audioRef);
+    } catch (err) {
+      if (!mountedRef.current) return;
+      setAwaiting(null);
+      const message =
+        err instanceof Error ? err.message : 'Something went wrong. Please try again.';
+      setTurns((t) => [...t, { id, error: message }]);
+    } finally {
+      if (mountedRef.current) setPhase('idle');
+    }
+  }, []);
+
+  const { isRecording, secondsLeft, error: recorderError, start, stop } = useVoiceRecorder({
+    onRecorded: handleRecorded,
+  });
+
+  useEffect(() => {
+    if (isRecording) {
+      setPhase('listening');
+    } else {
+      setPhase((prev) => (prev === 'listening' ? 'idle' : prev));
+    }
+  }, [isRecording]);
+
+  useEffect(() => {
+    setAwaiting(null);
+  }, [journeyId]);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      audioRef.current?.pause();
+    };
+  }, []);
+
+  const supported = isRecordingSupported();
+  const busy = phase === 'thinking' || phase === 'speaking';
+
+  const onMicClick = () => {
+    if (isRecording) {
+      stop();
+    } else if (!busy) {
+      audioRef.current?.pause();
+      void start();
+    }
+  };
+
+  const status =
+    phase === 'listening'
+      ? `Listening… tap to stop (${secondsLeft}s)`
+      : phase === 'thinking'
+        ? 'Thinking…'
+        : phase === 'speaking'
+          ? 'Speaking…'
+          : 'Tap the mic and ask about your train';
+
+  return (
+    <div className="max-w-2xl mx-auto px-4 sm:px-6 py-8 space-y-6">
+      <div className="flex items-start justify-between gap-3">
+        <div>
+          <h1 className="text-2xl font-bold tracking-tight text-slate-900">Voice Assistant</h1>
+          <p className="text-sm text-slate-600 mt-1">
+            Ask in your own language. For example: where is my train, will I miss my connection, or
+            what other train can I take.
+          </p>
+        </div>
+        {onBackToTrip && (
+          <button
+            type="button"
+            onClick={onBackToTrip}
+            className="shrink-0 inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg border border-slate-200 bg-white text-slate-700 hover:bg-slate-50 cursor-pointer"
+          >
+            <ArrowLeft className="h-3.5 w-3.5" />
+            Back to my trip
+          </button>
+        )}
+      </div>
+
+      <div className="flex flex-wrap items-center gap-3 text-xs">
+        <label className="flex items-center gap-2 text-slate-700 font-medium">
+          Language
+          <select
+            value={language}
+            onChange={(e) => setLanguage(e.target.value)}
+            disabled={phase !== 'idle'}
+            className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs focus:outline-none focus:ring-2 focus:ring-slate-900/15"
+          >
+            {LANGUAGES.map((l) => (
+              <option key={l.code} value={l.code}>
+                {l.label}
+              </option>
+            ))}
+          </select>
+        </label>
+        <span className="px-2.5 py-1 rounded-full border border-slate-200 bg-white text-slate-600">
+          {journeyId
+            ? `Using your trip ${journeyId}`
+            : 'No trip loaded: connection and alternatives need a planned trip'}
+        </span>
+        {awaiting === 'missed_station' && (
+          <span className="px-2.5 py-1 rounded-full border border-amber-200 bg-amber-50 text-amber-800 font-medium">
+            Waiting for: station you missed
+          </span>
+        )}
+      </div>
+
+      <div className="flex flex-col items-center gap-3 py-6 rounded-2xl border border-slate-200 bg-white">
+        <button
+          type="button"
+          onClick={onMicClick}
+          disabled={!supported || busy}
+          aria-label={isRecording ? 'Stop recording' : 'Start recording'}
+          className={`h-24 w-24 rounded-full flex items-center justify-center text-white shadow-md transition-colors focus:outline-none focus:ring-4 focus:ring-slate-900/20 ${
+            isRecording
+              ? 'bg-red-600 hover:bg-red-700 animate-pulse cursor-pointer'
+              : busy
+                ? 'bg-slate-400 cursor-not-allowed'
+                : 'bg-slate-900 hover:bg-slate-800 cursor-pointer'
+          } disabled:cursor-not-allowed`}
+        >
+          {isRecording ? (
+            <Square className="h-9 w-9" />
+          ) : phase === 'thinking' ? (
+            <Loader2 className="h-9 w-9 animate-spin" />
+          ) : phase === 'speaking' ? (
+            <Volume2 className="h-9 w-9" />
+          ) : (
+            <Mic className="h-9 w-9" />
+          )}
+        </button>
+        <p className="text-sm font-medium text-slate-700" role="status" aria-live="polite">
+          {supported ? status : 'Voice recording is not supported in this browser.'}
+        </p>
+        {recorderError && (
+          <p className="flex items-center gap-1.5 text-xs text-red-700">
+            <AlertCircle className="h-3.5 w-3.5" />
+            {recorderError}
+          </p>
+        )}
+      </div>
+
+      {turns.length === 0 && (
+        <div className="text-xs text-slate-500 space-y-1.5">
+          <p className="font-semibold text-slate-600">Try saying</p>
+          <ul className="flex flex-wrap gap-2">
+            {EXAMPLES.map((ex) => (
+              <li key={ex} className="px-2.5 py-1 rounded-full bg-slate-100 border border-slate-200 text-slate-700">
+                “{ex}”
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+
+      <ul className="space-y-4">
+        {turns.map((turn) => (
+          <li key={turn.id} className="space-y-2">
+            {turn.error ? (
+              <div className="rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-800 flex items-start gap-2">
+                <AlertCircle className="h-4 w-4 mt-0.5 shrink-0" />
+                {turn.error}
+              </div>
+            ) : turn.response ? (
+              <>
+                <div className="ml-auto max-w-[85%] rounded-2xl rounded-br-sm bg-slate-900 text-white px-4 py-2.5 text-sm">
+                  {turn.response.transcript || '(nothing heard)'}
+                </div>
+                <div className="max-w-[85%] rounded-2xl rounded-bl-sm border border-slate-200 bg-white px-4 py-3 space-y-2">
+                  <p className="text-sm text-slate-900">{turn.response.answer_text}</p>
+                  <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-semibold">
+                    <span className="px-2 py-0.5 rounded-full bg-slate-100 text-slate-700 border border-slate-200">
+                      {INTENT_LABELS[turn.response.intent]}
+                    </span>
+                    {turn.response.train_id && (
+                      <span className="px-2 py-0.5 rounded-full bg-slate-100 text-slate-700 border border-slate-200">
+                        Train {turn.response.train_id}
+                      </span>
+                    )}
+                    {turn.response.data_source === 'SIMULATED' && (
+                      <span className="px-2 py-0.5 rounded-full bg-amber-50 text-amber-800 border border-amber-200">
+                        Simulated data
+                      </span>
+                    )}
+                    {turn.response.audio_base64 && (
+                      <button
+                        type="button"
+                        onClick={() => void playAudio(turn.response!, audioRef)}
+                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-white text-slate-700 border border-slate-200 hover:bg-slate-50 cursor-pointer"
+                      >
+                        <Volume2 className="h-3 w-3" />
+                        Replay
+                      </button>
+                    )}
+                  </div>
+                  {turn.response.warnings.map((w) => (
+                    <p key={w} className="text-xs text-slate-500">
+                      {WARNING_TEXT[w] ?? w}
+                    </p>
+                  ))}
+                </div>
+              </>
+            ) : null}
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+}

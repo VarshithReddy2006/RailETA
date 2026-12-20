@@ -46,3 +46,6 @@ Thumbs.db
 .idea/
 *.sw?
 Trishank.md
+voice_agent_implementation.md
+
+backend/scripts/_smoke_out/

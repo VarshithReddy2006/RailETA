@@ -24,6 +24,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from app.api.admin_routes import admin_router
 from app.api.routes import router, validate_runtime_config
 from app.api.schedule_routes import checkin_public_router, schedule_admin_router
+from app.api.voice_routes import voice_router
 from app.contract import load_openapi_examples
 from app.schemas import ErrorDetail, ErrorEnvelope, HealthResponse
 
@@ -36,6 +37,9 @@ _EMAIL_IN_PATH_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}"
 _DEFAULT_ORIGIN = "http://localhost:5173"
 _REQUEST_ID_HEADER = b"x-request-id"
 MAX_REQUEST_BODY_BYTES = 32_768
+# Voice queries carry a short audio clip, so this one route gets a larger cap.
+VOICE_QUERY_PATH = "/v1/voice/query"
+MAX_VOICE_BODY_BYTES = 1_048_576
 _BODY_METHODS = frozenset({"POST", "PUT", "PATCH"})
 
 
@@ -161,6 +165,11 @@ class PayloadSizeLimitMiddleware:
             await self.app(scope, receive, send)
             return
 
+        max_bytes = (
+            MAX_VOICE_BODY_BYTES
+            if str(scope.get("path", "")) == VOICE_QUERY_PATH
+            else self.max_bytes
+        )
         request_id = (scope.get("state") or {}).get("request_id")
         headers = {k.lower(): v for k, v in (scope.get("headers") or [])}
         raw_cl = headers.get(b"content-length")
@@ -179,12 +188,12 @@ class PayloadSizeLimitMiddleware:
                     request_id=request_id,
                 )
                 return
-            if content_length > self.max_bytes:
+            if content_length > max_bytes:
                 await _send_error_envelope(
                     send,
                     status_code=413,
                     code="PAYLOAD_TOO_LARGE",
-                    message=f"Request body exceeds maximum allowed size of {self.max_bytes} bytes.",
+                    message=f"Request body exceeds maximum allowed size of {max_bytes} bytes.",
                     request_id=request_id,
                 )
                 return
@@ -209,12 +218,12 @@ class PayloadSizeLimitMiddleware:
                 continue
             chunk = message.get("body") or b""
             total_bytes += len(chunk)
-            if total_bytes > self.max_bytes:
+            if total_bytes > max_bytes:
                 await _send_error_envelope(
                     send,
                     status_code=413,
                     code="PAYLOAD_TOO_LARGE",
-                    message=f"Request body exceeds maximum allowed size of {self.max_bytes} bytes.",
+                    message=f"Request body exceeds maximum allowed size of {max_bytes} bytes.",
                     request_id=request_id,
                 )
                 return
@@ -369,6 +378,7 @@ def create_app() -> FastAPI:
     _register_exception_handlers(app)
     app.include_router(router)
     app.include_router(admin_router)
+    app.include_router(voice_router)
     app.include_router(schedule_admin_router)
     app.include_router(checkin_public_router)
 

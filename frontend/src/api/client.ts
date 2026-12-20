@@ -17,6 +17,7 @@ import type {
   SimulateRequest,
   TrainCheckinRequest,
   TrainCheckinResponse,
+  VoiceQueryResponse,
   WeatherGridResponse,
 } from '../types/api';
 
@@ -162,6 +163,24 @@ export const apiClient = {
     );
   },
 
+  async voiceQuery(
+    audio: Blob,
+    opts: { language?: string; journeyId?: string | null; pendingIntent?: 'catch_up' | null } = {}
+  ): Promise<VoiceQueryResponse> {
+    if (USE_MOCK) return mockApi.voiceQuery(opts);
+    const params = new URLSearchParams();
+    if (opts.language && opts.language !== 'unknown') params.set('language', opts.language);
+    if (opts.journeyId) params.set('journey_id', opts.journeyId);
+    if (opts.pendingIntent) params.set('pending_intent', opts.pendingIntent);
+    const qs = params.toString();
+    const rawType = audio.type || 'audio/webm';
+    const contentType = rawType.startsWith('video/webm') ? rawType.replace('video/webm', 'audio/webm') : rawType;
+    return requestJson<VoiceQueryResponse>(`/v1/voice/query${qs ? `?${qs}` : ''}`, {
+      method: 'POST',
+      body: audio,
+      headers: { 'Content-Type': contentType },
+    });
+  },
   async getAdminFleet(): Promise<AdminFleetResponse> {
     if (USE_MOCK) return mockApi.getAdminFleet();
     return requestJson<AdminFleetResponse>('/v1/admin/fleet');

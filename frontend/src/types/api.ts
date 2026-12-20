@@ -248,6 +248,27 @@ export interface AdminFleetResponse {
   trains: FleetTrainStatus[];
 }
 
+export type VoiceIntent =
+  | 'train_status'
+  | 'train_delay'
+  | 'connection_risk'
+  | 'alternatives'
+  | 'catch_up'
+  | 'unknown';
+
+export interface VoiceQueryResponse {
+  transcript: string;
+  language_code: string | null;
+  intent: VoiceIntent;
+  answer_text: string;
+  audio_base64: string | null;
+  audio_mime_type: string | null;
+  journey_id: string | null;
+  train_id: string | null;
+  data_source: SourceType | null;
+  awaiting?: 'missed_station' | null;
+  warnings: string[];
+}
 export interface HourlyScheduleBucket {
   hour: number;
   label: string;
