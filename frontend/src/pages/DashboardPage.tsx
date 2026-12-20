@@ -19,6 +19,7 @@ interface DashboardPageProps {
   isLoading: boolean;
   errorMessage: string | null;
   onRetry: () => void;
+  onGoHome?: () => void;
   onSubscribeAlert: (payload: AlertSubscriptionRequest) => Promise<AlertSubscriptionResponse>;
 }
 
@@ -27,6 +28,7 @@ export function DashboardPage({
   isLoading,
   errorMessage,
   onRetry,
+  onGoHome,
   onSubscribeAlert,
 }: DashboardPageProps) {
   if (isLoading && !data) {
@@ -56,14 +58,25 @@ export function DashboardPage({
           <AlertCircle className="h-8 w-8 text-red-600 mx-auto" />
           <h2 className="text-base font-bold text-red-950">Could not load your train status</h2>
           <p className="text-sm text-red-800">{errorMessage}</p>
-          <button
-            type="button"
-            onClick={onRetry}
-            className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-red-700 hover:bg-red-800 text-white text-xs font-semibold cursor-pointer"
-          >
-            <RefreshCw className="h-3.5 w-3.5" />
-            Try Again
-          </button>
+          <div className="flex items-center justify-center gap-2 pt-1">
+            <button
+              type="button"
+              onClick={onRetry}
+              className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-red-700 hover:bg-red-800 text-white text-xs font-semibold cursor-pointer"
+            >
+              <RefreshCw className="h-3.5 w-3.5" />
+              Try Again
+            </button>
+            {onGoHome && (
+              <button
+                type="button"
+                onClick={onGoHome}
+                className="inline-flex items-center gap-2 px-4 py-2 rounded-lg border border-red-200 bg-white hover:bg-red-100 text-red-900 text-xs font-semibold cursor-pointer"
+              >
+                Plan New Trip
+              </button>
+            )}
+          </div>
         </div>
       </div>
     );

@@ -38,6 +38,7 @@ export default function App() {
 
   const [journeyData, setJourneyData] = useState<JourneyPlanResponse | null>(null);
   const [lastRequest, setLastRequest] = useState<JourneyPlanRequest | null>(null);
+  const [lastLookupId, setLastLookupId] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
@@ -67,16 +68,22 @@ export default function App() {
   };
 
   const handleLookupJourney = useCallback(async (journeyId: string) => {
+    const cleanId = journeyId.trim();
     setIsLoading(true);
     setErrorMessage(null);
+    setLastLookupId(cleanId);
+    setJourneyData(null);
     setRoleMode('passenger');
     setView('dashboard');
+    window.scrollTo({ top: 0, behavior: 'smooth' });
     try {
-      const res = await apiClient.getJourney(journeyId);
+      const res = await apiClient.getJourney(cleanId);
       setJourneyData(res);
       setUrlJourneyId(res.journey_id);
     } catch (err) {
-      setErrorMessage(err instanceof Error ? err.message : `Could not load journey ${journeyId}.`);
+      setJourneyData(null);
+      setUrlJourneyId(null);
+      setErrorMessage(err instanceof Error ? err.message : `Could not load journey ${cleanId}.`);
     } finally {
       setIsLoading(false);
     }
@@ -106,6 +113,8 @@ export default function App() {
   const handleRetry = () => {
     if (journeyData) {
       void handleLookupJourney(journeyData.journey_id);
+    } else if (lastLookupId) {
+      void handleLookupJourney(lastLookupId);
     } else if (lastRequest) {
       void handlePlanJourney(lastRequest);
     }
@@ -169,6 +178,12 @@ export default function App() {
             isLoading={isLoading}
             errorMessage={errorMessage}
             onRetry={handleRetry}
+            onGoHome={() => {
+              setErrorMessage(null);
+              setLastLookupId(null);
+              setView('setup');
+              setUrlJourneyId(null);
+            }}
             onSubscribeAlert={handleSubscribeAlert}
           />
         )}
