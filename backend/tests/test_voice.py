@@ -634,3 +634,21 @@ def test_phrase_answer_rejects_hallucinated_numbers_and_raw_enums():
     out2 = phrase_answer(enum_leak, facts, "en-IN")
     assert "HISTORICAL" not in out2
     assert "12302" in out2 and "35" in out2
+
+
+def test_alternatives_requires_alt_train_id_and_rejects_incoming_train_id():
+    facts = {
+        "kind": "alternatives",
+        "current_train": "12728",
+        "options": [
+            {"train_id": "17240", "train_name": "Simhadri Express", "departs_ist": "07:10"}
+        ],
+        "simulated": True,
+    }
+    bad = FakeSarvam(phrased="Train 12728 is the Simhadri Express departing at 07:10.")
+    out = phrase_answer(bad, facts, "en-IN")
+    assert "17240" in out
+    assert "12728" not in out
+
+    good = FakeSarvam(phrased="You can take Simhadri Express 17240 departing at 07:10.")
+    assert phrase_answer(good, facts, "en-IN") == good.phrased

@@ -131,11 +131,17 @@ def build_facts(
         return {"kind": "no_alternatives", **base}
     return {
         "kind": "alternatives",
+        "current_train": journey.train_id,
         "options": [
-            {"train": a.train_name, "departs_ist": a.departure_at.astimezone(_IST).strftime("%H:%M")}
+            {
+                "train_id": a.train_id,
+                "train_name": a.train_name,
+                "departs_ist": a.departure_at.astimezone(_IST).strftime("%H:%M"),
+            }
             for a in journey.alternatives[:2]
         ],
-        **base,
+        "simulated": simulated,
+        "data_source": journey.source.type.value,
     }
 
 
@@ -155,6 +161,10 @@ def required_numbers(facts: dict[str, Any]) -> list[str]:
         alt_id = str(alt_trains[0].get("train_id") or "")
         if alt_id.isdigit():
             numbers.append(alt_id)
+    if facts.get("kind") == "alternatives" and facts.get("options"):
+        first_opt_id = str(facts["options"][0].get("train_id") or "")
+        if first_opt_id.isdigit():
+            numbers.append(first_opt_id)
     if facts.get("kind") in ("train_status", "no_live_updates") and facts.get("train") and str(facts["train"]).isdigit():
         numbers.append(str(facts["train"]))
     return numbers
@@ -233,7 +243,12 @@ def template_answer(facts: dict[str, Any], language_code: str | None) -> str:
     if kind == "no_connection":
         return "इस यात्रा में कोई कनेक्टिंग ट्रेन नहीं जोड़ी गई है।" if hi else "No connecting train was added to this journey."
     if kind == "alternatives":
-        listing = ", ".join(f"{o['train']} {o['departs_ist']}" for o in facts["options"])
+        listing = ", ".join(
+            f"{o.get('train_name') or o.get('train')} ({o['train_id']}) {o['departs_ist']}"
+            if o.get("train_id")
+            else f"{o.get('train_name') or o.get('train')} {o['departs_ist']}"
+            for o in facts["options"]
+        )
         return (f"विकल्प: {listing}।" if hi else f"Alternatives: {listing}.") + sim
     if kind == "ask_missed_station":
         return (
@@ -442,6 +457,8 @@ _BUFFER_WORD_RE = re.compile(
 def _sanitize_facts_for_llm(facts: dict[str, Any]) -> dict[str, Any]:
     clean = dict(facts)
     clean.pop("data_source", None)
+    if clean.get("kind") == "alternatives":
+        clean.pop("current_train", None)
     if clean.get("kind") == "connection_risk":
         risk_labels = {
             "SAFE": "safe",
