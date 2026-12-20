@@ -166,7 +166,7 @@ class PayloadSizeLimitMiddleware:
 
         max_bytes = (
             MAX_VOICE_BODY_BYTES
-            if str(scope.get("path", "")).endswith(VOICE_QUERY_PATH)
+            if str(scope.get("path", "")) == VOICE_QUERY_PATH
             else self.max_bytes
         )
         request_id = (scope.get("state") or {}).get("request_id")

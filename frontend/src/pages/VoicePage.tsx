@@ -72,6 +72,7 @@ export function VoicePage({ journeyId, onBackToTrip }: VoicePageProps) {
   const [phase, setPhase] = useState<Phase>('idle');
   const [turns, setTurns] = useState<Turn[]>([]);
   const audioRef = useRef<HTMLAudioElement | null>(null);
+  const mountedRef = useRef(true);
   const nextId = useRef(1);
   const languageRef = useRef(language);
   languageRef.current = language;
@@ -86,15 +87,17 @@ export function VoicePage({ journeyId, onBackToTrip }: VoicePageProps) {
         language: languageRef.current,
         journeyId: journeyRef.current,
       });
+      if (!mountedRef.current) return;
       setTurns((t) => [...t, { id, response }]);
       setPhase('speaking');
       await playAudio(response, audioRef);
     } catch (err) {
+      if (!mountedRef.current) return;
       const message =
         err instanceof Error ? err.message : 'Something went wrong. Please try again.';
       setTurns((t) => [...t, { id, error: message }]);
     } finally {
-      setPhase('idle');
+      if (mountedRef.current) setPhase('idle');
     }
   }, []);
 
@@ -103,14 +106,23 @@ export function VoicePage({ journeyId, onBackToTrip }: VoicePageProps) {
   });
 
   useEffect(() => {
-    if (isRecording) setPhase('listening');
+    if (isRecording) {
+      setPhase('listening');
+    } else {
+      setPhase((prev) => (prev === 'listening' ? 'idle' : prev));
+    }
   }, [isRecording]);
 
-  useEffect(() => () => audioRef.current?.pause(), []);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      audioRef.current?.pause();
+    };
+  }, []);
 
   const supported = isRecordingSupported();
   const busy = phase === 'thinking' || phase === 'speaking';
-  const lastTurn = turns[turns.length - 1];
 
   const onMicClick = () => {
     if (isRecording) {
@@ -252,7 +264,7 @@ export function VoicePage({ journeyId, onBackToTrip }: VoicePageProps) {
                         Simulated data
                       </span>
                     )}
-                    {turn.response.audio_base64 && turn === lastTurn && (
+                    {turn.response.audio_base64 && (
                       <button
                         type="button"
                         onClick={() => void playAudio(turn.response!, audioRef)}

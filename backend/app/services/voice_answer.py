@@ -7,11 +7,13 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from datetime import timedelta, timezone
 from typing import Any
 
 from app.schemas import JourneyPlanResponse, SourceType, TrainUpdatesResponse
 from app.schemas.voice import VoiceIntentName
+from app.services.data_provider import load_routes_fixture
 from app.services.sarvam_client import SarvamClient, SarvamError
 from app.services.voice_intent import to_ascii_digits
 
@@ -26,7 +28,7 @@ LANGUAGE_NAMES = {
     "as-IN": "Assamese", "ne-IN": "Nepali",
 }
 
-_NUMBER_KEYS = ("delay_minutes", "destination_delay_minutes", "buffer_p50_minutes", "buffer_p90_minutes")
+_NUMBER_KEYS = ("delay_minutes", "destination_delay_minutes", "buffer_p50_minutes")
 
 
 def build_facts(
@@ -41,7 +43,35 @@ def build_facts(
         return {"kind": "unknown"}
 
     if intent in ("train_status", "train_delay"):
+        if (
+            journey is not None
+            and journey.train_id == train_id
+            and journey.sections
+            and (journey.source.type == SourceType.SIMULATED or updates is None or not updates.updates)
+        ):
+            first_sec = journey.sections[0]
+            last_sec = journey.sections[-1]
+            return {
+                "kind": "train_status",
+                "train": journey.train_id,
+                "last_station": first_sec.station_code,
+                "delay_minutes": first_sec.delay_minutes_p50,
+                "destination": journey.destination_station,
+                "destination_delay_minutes": last_sec.delay_minutes_p50,
+                "simulated": journey.source.type == SourceType.SIMULATED,
+                "data_source": journey.source.type.value,
+            }
         if updates is None or not updates.updates:
+            route = load_routes_fixture()["routes"].get(train_id) if train_id else None
+            if route is not None and not str(train_id).startswith("DEMO-"):
+                return {
+                    "kind": "no_live_updates",
+                    "train": train_id,
+                    "train_name": route["train_name"],
+                    "origin": route["origin_station"],
+                    "destination": route["destination_station"],
+                    "data_source": SourceType.HISTORICAL.value,
+                }
             return {"kind": "train_not_found", "train": train_id}
         latest = max(updates.updates, key=lambda u: u.observed_at)
         facts: dict[str, Any] = {
@@ -89,8 +119,12 @@ def build_facts(
 
 def required_numbers(facts: dict[str, Any]) -> list[str]:
     """Numbers (as ASCII strings) that a faithful answer must contain."""
-    numbers = [str(abs(int(facts[k]))) for k in _NUMBER_KEYS if isinstance(facts.get(k), int) and facts[k] != 0]
-    if facts.get("train") and str(facts["train"]).isdigit():
+    numbers = [
+        str(abs(int(facts[k])))
+        for k in _NUMBER_KEYS
+        if isinstance(facts.get(k), int) and not isinstance(facts.get(k), bool) and facts[k] != 0
+    ]
+    if facts.get("kind") in ("train_status", "no_live_updates") and facts.get("train") and str(facts["train"]).isdigit():
         numbers.append(str(facts["train"]))
     return numbers
 
@@ -141,15 +175,29 @@ def template_answer(facts: dict[str, Any], language_code: str | None) -> str:
             if "destination_delay_minutes" in facts:
                 text += f" Expected at {facts['destination']}: {_late_en(facts['destination_delay_minutes'])}."
         return text + sim
+    if kind == "no_live_updates":
+        if hi:
+            return (
+                f"ट्रेन {facts['train']} ({facts['train_name']}) {facts['origin']} से "
+                f"{facts['destination']} के बीच चलती है, लेकिन अभी कोई लाइव अपडेट उपलब्ध नहीं है।"
+            )
+        return (
+            f"Train {facts['train']} ({facts['train_name']}) runs from {facts['origin']} to "
+            f"{facts['destination']}, but no live delay updates are available right now."
+        )
     if kind == "train_not_found":
         return "मुझे इस ट्रेन की जानकारी नहीं मिली।" if hi else "I could not find information for that train."
     if kind == "connection_risk":
         band = (_RISK_HI if hi else _RISK_EN)[facts["risk"]]
-        tail = (
-            f" बफर {facts['buffer_p50_minutes']} मिनट।"
-            if hi
-            else f" Expected buffer is {facts['buffer_p50_minutes']} minutes."
-        )
+        buf = int(facts["buffer_p50_minutes"])
+        if buf < 0:
+            tail = (
+                f" कनेक्शन बफर {-buf} मिनट कम है।"
+                if hi
+                else f" Connection buffer is short by {-buf} minutes."
+            )
+        else:
+            tail = f" बफर {buf} मिनट।" if hi else f" Expected buffer is {buf} minutes."
         return band + tail + sim
     if kind == "no_connection":
         return "इस यात्रा में कोई कनेक्टिंग ट्रेन नहीं जोड़ी गई है।" if hi else "No connecting train was added to this journey."
@@ -181,14 +229,22 @@ _PHRASE_SYSTEM = (
 
 def _numbers_present(answer: str, numbers: list[str]) -> bool:
     ascii_answer = to_ascii_digits(answer)
-    return all(n in ascii_answer for n in numbers)
+    return all(re.search(rf"(?<!\d){re.escape(n)}(?!\d)", ascii_answer) for n in numbers)
 
 
-def phrase_answer(client: SarvamClient, facts: dict[str, Any], language_code: str | None) -> str:
-    """Ask the model to phrase the facts; use the template if the result is unusable."""
+def phrase_answer_for_voice(
+    client: SarvamClient, facts: dict[str, Any], language_code: str | None
+) -> tuple[str, str]:
+    """Phrase facts in ``language_code`` and return ``(answer_text, tts_language_code)``.
+
+    Falls back to a deterministic Hindi/English template if the LLM fails or drops numbers;
+    when that fallback produces English for another regional language, ``tts_language_code``
+    is ``"en-IN"`` so TTS speaks English clearly.
+    """
     fallback = template_answer(facts, language_code)
+    fallback_tts_lang = "hi-IN" if language_code == "hi-IN" else "en-IN"
     if facts["kind"] in ("unknown", "need_journey"):
-        return fallback
+        return fallback, fallback_tts_lang
     language = LANGUAGE_NAMES.get(language_code or "", "English")
     try:
         text = client.chat(
@@ -197,8 +253,14 @@ def phrase_answer(client: SarvamClient, facts: dict[str, Any], language_code: st
             max_tokens=160,
         )
     except SarvamError:
-        return fallback
+        return fallback, fallback_tts_lang
     if not text or len(text) > 600 or not _numbers_present(text, required_numbers(facts)):
         logger.info("phrased answer rejected; using template kind=%s", facts["kind"])
-        return fallback
+        return fallback, fallback_tts_lang
+    return text, (language_code or "en-IN")
+
+
+def phrase_answer(client: SarvamClient, facts: dict[str, Any], language_code: str | None) -> str:
+    """Ask the model to phrase the facts; use the template if the result is unusable."""
+    text, _ = phrase_answer_for_voice(client, facts, language_code)
     return text

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 
 const MAX_SECONDS = 15;
+const MAX_AUDIO_BYTES = 1_048_576;
 // Order matters: Chrome/Firefox support webm or ogg, Safari only mp4.
 const MIME_CANDIDATES = ['audio/webm;codecs=opus', 'audio/webm', 'audio/ogg;codecs=opus', 'audio/mp4'];
 
@@ -75,26 +76,39 @@ export function useVoiceRecorder({ onRecorded }: UseVoiceRecorderOptions) {
     recorder.ondataavailable = (e) => {
       if (e.data.size > 0) chunksRef.current.push(e.data);
     };
+    recorder.onerror = () => {
+      releaseMic();
+      setIsRecording(false);
+      chunksRef.current = [];
+      setError('Recording failed. Please try again.');
+    };
     recorder.onstop = () => {
       releaseMic();
       setIsRecording(false);
       const type = recorder.mimeType || mimeType || 'audio/webm';
       const blob = new Blob(chunksRef.current, { type });
       chunksRef.current = [];
-      if (blob.size > 0) onRecordedRef.current(blob);
+      if (blob.size === 0) {
+        setError('No audio was captured. Please try speaking again.');
+        return;
+      }
+      if (blob.size > MAX_AUDIO_BYTES) {
+        setError('Recording exceeded 1 MB. Please ask a shorter question.');
+        return;
+      }
+      onRecordedRef.current(blob);
     };
 
     recorder.start();
     setIsRecording(true);
-    setSecondsLeft(MAX_SECONDS);
+    let remaining = MAX_SECONDS;
+    setSecondsLeft(remaining);
     timerRef.current = window.setInterval(() => {
-      setSecondsLeft((s) => {
-        if (s <= 1) {
-          stop();
-          return 0;
-        }
-        return s - 1;
-      });
+      remaining -= 1;
+      setSecondsLeft(Math.max(0, remaining));
+      if (remaining <= 0) {
+        stop();
+      }
     }, 1000);
   }, [releaseMic, stop]);
 

@@ -329,17 +329,21 @@ async function buildDynamicMockResponse(
 }
 
 export const mockApi = {
-  async voiceQuery(): Promise<VoiceQueryResponse> {
+  async voiceQuery(
+    opts: { language?: string; journeyId?: string | null } = {}
+  ): Promise<VoiceQueryResponse> {
     await new Promise((r) => setTimeout(r, 900));
+    const isHindi = opts.language === 'hi-IN';
     return {
-      transcript: 'Where is train 12302?',
-      language_code: 'en-IN',
+      transcript: isHindi ? 'ट्रेन 12302 कहाँ है?' : 'Where is train 12302?',
+      language_code: opts.language && opts.language !== 'unknown' ? opts.language : 'en-IN',
       intent: 'train_status',
-      answer_text:
-        'Train 12302 was last seen at CNB, running 35 minutes late. (simulated data)',
+      answer_text: isHindi
+        ? 'ट्रेन 12302 CNB पर थी और 35 मिनट देरी से चल रही है। (सिमुलेटेड डेटा)'
+        : 'Train 12302 was last seen at CNB, running 35 minutes late. (simulated data)',
       audio_base64: null,
       audio_mime_type: null,
-      journey_id: null,
+      journey_id: opts.journeyId ?? null,
       train_id: '12302',
       data_source: 'SIMULATED',
       warnings: ['MOCK_MODE'],

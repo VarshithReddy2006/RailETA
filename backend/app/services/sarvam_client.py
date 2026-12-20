@@ -8,6 +8,7 @@ import base64
 import json
 import logging
 import os
+import threading
 from dataclasses import dataclass
 
 import httpx
@@ -51,11 +52,11 @@ class Transcription:
 
 
 class SarvamClient:
-    def __init__(self, api_key: str, *, timeout_seconds: float = 12.0) -> None:
+    def __init__(self, api_key: str, *, timeout_seconds: float = 6.5) -> None:
         self._client = httpx.Client(
             base_url=BASE_URL,
             headers={"api-subscription-key": api_key},
-            timeout=httpx.Timeout(timeout_seconds),
+            timeout=httpx.Timeout(timeout_seconds, connect=3.0),
         )
 
     def _post(self, path: str, **kwargs) -> dict:
@@ -63,6 +64,9 @@ class SarvamClient:
         for _attempt in range(2):
             try:
                 resp = self._client.post(path, **kwargs)
+            except httpx.TimeoutException as exc:
+                last_error = SarvamError(f"timeout calling {path}: {type(exc).__name__}")
+                break  # Retrying after a timeout risks breaching the 29s API Gateway/Lambda cap.
             except httpx.HTTPError as exc:
                 last_error = SarvamError(f"network error calling {path}: {type(exc).__name__}")
                 continue
@@ -134,6 +138,7 @@ class SarvamClient:
 
 
 _CLIENT_CACHE: dict[str, SarvamClient] = {}
+_CLIENT_LOCK = threading.Lock()
 
 
 def get_sarvam_client() -> SarvamClient | None:
@@ -141,7 +146,8 @@ def get_sarvam_client() -> SarvamClient | None:
     key = os.environ.get("SARVAM_API_KEY", "").strip()
     if not key:
         return None
-    client = _CLIENT_CACHE.get(key)
-    if client is None:
-        client = _CLIENT_CACHE[key] = SarvamClient(key)
-    return client
+    with _CLIENT_LOCK:
+        client = _CLIENT_CACHE.get(key)
+        if client is None:
+            client = _CLIENT_CACHE[key] = SarvamClient(key)
+        return client

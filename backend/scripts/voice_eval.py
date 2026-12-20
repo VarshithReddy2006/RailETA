@@ -13,6 +13,7 @@ as an upper bound. Record real clips and send them with curl to check real-world
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 import time
 from dataclasses import dataclass
@@ -68,7 +69,9 @@ def main() -> None:
     args = parser.parse_args()
 
     cases = [c for c in CASES if not args.lang or c.lang == args.lang]
-    sarvam = SarvamClient(load_key())
+    key = load_key()
+    os.environ.setdefault("SARVAM_API_KEY", key)
+    sarvam = SarvamClient(key)
     client = TestClient(app)
 
     lang_ok = intent_ok = train_ok = 0

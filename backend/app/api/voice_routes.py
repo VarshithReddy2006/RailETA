@@ -19,7 +19,7 @@ from app.schemas import JourneyPlanResponse, TrainUpdatesResponse
 from app.schemas.voice import VoiceQueryResponse
 from app.services.data_provider import DataProviderError
 from app.services.sarvam_client import TTS_LANGUAGES, SarvamClient, SarvamError, get_sarvam_client
-from app.services.voice_answer import build_facts, phrase_answer, template_answer
+from app.services.voice_answer import build_facts, phrase_answer_for_voice, template_answer
 from app.services.voice_intent import extract_intent
 
 logger = logging.getLogger("raileta.voice")
@@ -97,13 +97,14 @@ def voice_query(
             ) from exc
         raise _http_error(502, "VOICE_UPSTREAM_ERROR", "Speech service is unavailable. Try again.") from exc
 
-    lang = heard.language_code if language == "unknown" else language
-    train_id: str | None = journey.train_id if journey else None
+    lang = (heard.language_code or "en-IN") if language == "unknown" else language
+    train_id: str | None = None
 
     if not heard.transcript:
         intent = "unknown"
         facts = {"kind": "unknown"}
         answer = template_answer(facts, lang)
+        tts_lang = "hi-IN" if lang == "hi-IN" else "en-IN"
     else:
         parsed = extract_intent(sarvam, heard.transcript)
         intent = parsed.intent
@@ -111,7 +112,9 @@ def voice_query(
         if is_status:
             # A spoken train number or name wins over the journey's train. An unrecognised name must
             # not silently fall back to the journey's train.
-            train_id = None if parsed.unresolved_name else (parsed.train_number or train_id)
+            train_id = None if parsed.unresolved_name else (parsed.train_number or (journey.train_id if journey else None))
+        elif intent in ("connection_risk", "alternatives") and journey is not None:
+            train_id = journey.train_id
         updates: TrainUpdatesResponse | None = None
         if is_status and train_id:
             try:
@@ -119,13 +122,13 @@ def voice_query(
             except DataProviderError:
                 updates = None
         facts = build_facts(intent, journey=journey, updates=updates, train_id=train_id)
-        answer = phrase_answer(sarvam, facts, lang)
+        answer, tts_lang = phrase_answer_for_voice(sarvam, facts, lang)
 
     audio_b64: str | None = None
     audio_mime: str | None = None
     if lang in TTS_LANGUAGES:
         try:
-            audio_b64 = base64.b64encode(sarvam.synthesize(answer, lang)).decode("ascii")
+            audio_b64 = base64.b64encode(sarvam.synthesize(answer, tts_lang)).decode("ascii")
             audio_mime = "audio/wav"
         except SarvamError:
             warnings.append("TTS_UNAVAILABLE")

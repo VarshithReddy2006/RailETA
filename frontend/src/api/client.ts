@@ -157,15 +157,17 @@ export const apiClient = {
     audio: Blob,
     opts: { language?: string; journeyId?: string | null } = {}
   ): Promise<VoiceQueryResponse> {
-    if (USE_MOCK) return mockApi.voiceQuery();
+    if (USE_MOCK) return mockApi.voiceQuery(opts);
     const params = new URLSearchParams();
     if (opts.language && opts.language !== 'unknown') params.set('language', opts.language);
     if (opts.journeyId) params.set('journey_id', opts.journeyId);
     const qs = params.toString();
+    const rawType = audio.type || 'audio/webm';
+    const contentType = rawType.startsWith('video/webm') ? rawType.replace('video/webm', 'audio/webm') : rawType;
     return requestJson<VoiceQueryResponse>(`/v1/voice/query${qs ? `?${qs}` : ''}`, {
       method: 'POST',
       body: audio,
-      headers: { 'Content-Type': audio.type || 'audio/webm' },
+      headers: { 'Content-Type': contentType },
     });
   },
   async getAdminFleet(): Promise<AdminFleetResponse> {

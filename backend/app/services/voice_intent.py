@@ -21,7 +21,7 @@ _INTENTS = tuple(get_args(VoiceIntentName))
 _TRAIN_NUMBER_RE = re.compile(r"(?<!\d)((?:\d[ ,-]?){4}\d)(?!\d)")
 # Words too common in train names to identify one.
 _GENERIC_NAME_WORDS = frozenset(
-    {"express", "superfast", "special", "passenger", "mail", "train", "demo", "the", "exp", "sf"}
+    {"express", "superfast", "super", "fast", "special", "passenger", "mail", "train", "demo", "the", "exp", "sf"}
 )
 
 _SYSTEM_PROMPT = (
@@ -81,12 +81,24 @@ def resolve_train_name(name: str) -> str | None:
     return matches[0] if len(matches) == 1 else None
 
 
+def _strip_json_fences(raw: str) -> str:
+    text = raw.strip()
+    if text.startswith("```"):
+        lines = text.splitlines()
+        if lines and lines[0].startswith("```"):
+            lines = lines[1:]
+        if lines and lines[-1].strip() == "```":
+            lines = lines[:-1]
+        text = "\n".join(lines).strip()
+    return text
+
+
 def extract_intent(client: SarvamClient, transcript: str) -> ParsedIntent:
     """Ask the chat model for the intent. Falls back to a regex guess if the reply is unusable."""
     fallback_number = find_train_number(transcript)
     try:
         raw = client.chat(_SYSTEM_PROMPT, transcript, json_mode=True, max_tokens=120)
-        parsed = ParsedIntent.model_validate(json.loads(raw))
+        parsed = ParsedIntent.model_validate(json.loads(_strip_json_fences(raw)))
     except (SarvamError, ValueError, ValidationError, TypeError):
         logger.warning("intent extraction failed; using fallback")
         intent = "train_status" if fallback_number else "unknown"

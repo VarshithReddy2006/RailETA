@@ -13,8 +13,8 @@ from app.db import JourneyRepository
 from app.main import app
 from app.schemas import JourneyPlanResponse
 from app.services.sarvam_client import SarvamError, Transcription, get_sarvam_client
-from app.services.voice_answer import required_numbers
-from app.services.voice_intent import find_train_number, resolve_train_name
+from app.services.voice_answer import phrase_answer, required_numbers, template_answer
+from app.services.voice_intent import extract_intent, find_train_number, resolve_train_name
 from tests.test_b6_dynamodb_repo import FakeDynamoTable
 
 _EXAMPLES = load_openapi_examples()
@@ -41,6 +41,7 @@ class FakeSarvam:
         self.tts_error = tts_error
         self.keyterms: list[str] | None = None
         self.stt_language: str | None = None
+        self.tts_languages: list[str] = []
 
     def transcribe(self, audio, *, filename, content_type, language_code="unknown", keyterms=None):
         if self.stt_error:
@@ -59,6 +60,7 @@ class FakeSarvam:
     def synthesize(self, text, language_code):
         if self.tts_error:
             raise self.tts_error
+        self.tts_languages.append(language_code)
         return b"RIFFfakewav"
 
 
@@ -266,3 +268,111 @@ def test_unknown_train_name_does_not_fall_back_to_journey_train(client):
     body = query(client, f"?journey_id={journey.journey_id}").json()
     assert body["train_id"] is None
     assert "could not find" in body["answer_text"]
+
+
+def test_known_train_without_sample_updates_uses_route_info(client):
+    use(FakeSarvam(
+        transcript="where is garib rath",
+        intent={"intent": "train_status", "train_number": None, "train_name": "Garib Rath"},
+    ))
+    body = query(client).json()
+    assert body["train_id"] == "12740"
+    assert "12740" in body["answer_text"]
+    assert "no live delay updates" in body["answer_text"].lower()
+
+
+def test_simulated_journey_uses_journey_delays_for_train_status(client):
+    journey = plan_journey(client)
+    use(FakeSarvam(
+        transcript="how late is my train",
+        intent={"intent": "train_delay", "train_number": None},
+    ))
+    body = query(client, f"?journey_id={journey.journey_id}").json()
+    assert body["train_id"] == journey.train_id
+    assert body["data_source"] == journey.source.type.value
+
+
+def test_alternatives_phrasing_does_not_require_old_train_number(client):
+    journey = plan_journey(client)
+    phrased = "You can take Garib Rath departing at 20:15."
+    use(FakeSarvam(
+        transcript="what other train can I take",
+        intent={"intent": "alternatives", "train_number": None},
+        phrased=phrased,
+    ))
+    body = query(client, f"?journey_id={journey.journey_id}").json()
+    assert body["answer_text"] == phrased
+
+
+def test_connection_risk_phrasing_accepts_p50_without_p90():
+    facts = {
+        "kind": "connection_risk",
+        "risk": "AT_RISK",
+        "buffer_p50_minutes": 12,
+        "buffer_p90_minutes": -5,
+        "train": "12728",
+        "simulated": True,
+    }
+    fake = FakeSarvam(phrased="Your connection is at risk with a 12 minute buffer.")
+    assert phrase_answer(fake, facts, "en-IN") == fake.phrased
+
+
+def test_numbers_present_uses_word_boundaries():
+    facts = {"kind": "train_status", "train": "12302", "delay_minutes": 5, "last_station": "CNB"}
+    fake = FakeSarvam(phrased="Train 12302 is 50 minutes late.")
+    out = phrase_answer(fake, facts, "en-IN")
+    assert "5 minutes late" in out
+
+
+def test_negative_buffer_template_reads_short_by_minutes():
+    facts = {
+        "kind": "connection_risk",
+        "risk": "HIGH_RISK",
+        "buffer_p50_minutes": -15,
+        "buffer_p90_minutes": -30,
+        "simulated": False,
+    }
+    text = template_answer(facts, "en-IN")
+    assert "Connection buffer is short by 15 minutes." in text
+    assert "-15" not in text
+
+
+def test_stt_none_language_defaults_to_english_with_tts(client):
+    fake = FakeSarvam(language=None, transcript="")
+    use(fake)
+    body = query(client).json()
+    assert body["language_code"] == "en-IN"
+    assert body["audio_base64"] is not None
+    assert "NO_VOICE_FOR_LANGUAGE" not in body["warnings"]
+
+
+def test_regional_language_fallback_uses_english_tts(client):
+    fake = FakeSarvam(language="en-IN")
+    use(fake)
+    body = query(client, "?language=ta-IN").json()
+    assert body["language_code"] == "ta-IN"
+    assert fake.tts_languages == ["en-IN"]
+
+
+def test_unknown_intent_clears_train_id(client):
+    journey = plan_journey(client)
+    use(FakeSarvam(transcript="", intent={"intent": "unknown"}))
+    body = query(client, f"?journey_id={journey.journey_id}").json()
+    assert body["intent"] == "unknown"
+    assert body["train_id"] is None
+
+
+def test_fenced_json_and_super_fast_name_are_parsed():
+    class FencedFake(FakeSarvam):
+        def chat(self, system, user, *, json_mode=False, max_tokens=300):
+            return '```json\n{"intent": "train_status", "train_name": "Godavari Super Fast"}\n```'
+
+    parsed = extract_intent(FencedFake(), "where is godavari super fast")
+    assert parsed.intent == "train_status"
+    assert parsed.train_number == "12728"
+    assert parsed.unresolved_name is False
+
+
+def test_payload_size_limit_only_applies_to_exact_voice_path(client):
+    resp = client.post("/foo/v1/voice/query", content=b"x" * 40_000, headers={"Content-Type": "application/json"})
+    assert resp.status_code == 413
