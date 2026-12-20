@@ -15,11 +15,8 @@ export function StaleBanner({ source }: StaleBannerProps) {
     >
       <AlertTriangle className="h-5 w-5 text-orange-600 shrink-0 mt-0.5" />
       <div>
-        <span className="font-semibold">STALE UPDATE:</span>{' '}
-        {source.age_minutes != null
-          ? `Last observation was ${source.age_minutes} minutes ago (>15m freshness policy threshold).`
-          : 'Observation exceeds the 15-minute freshness policy threshold.'}{' '}
-        Uncertainty intervals are widened; verify with official railway status before acting.
+        <span className="font-semibold">Notice:</span> Arrival estimate is based on an older
+        update; verify final train timing with official railway status or NTES.
       </div>
     </div>
   );

@@ -28,7 +28,8 @@ import type {
   AdminFleetResponse,
   FleetTrainCreateRequest,
   FleetTrainStatus,
-  HelplineTicketResponse,
+  HelplineTicketAdminResponse,
+  HelplineTicketStatus,
   NationalFleetResponse,
   NationalFleetTrainItem,
   PaceStatus,
@@ -89,7 +90,18 @@ export function AdminControlCenter({
 
   const [isSyncingWeather, setIsSyncingWeather] = useState(false);
   const [broadcastBanner, setBroadcastBanner] = useState<string | null>(null);
-  const [helplineTickets, setHelplineTickets] = useState<HelplineTicketResponse[]>([]);
+
+  // Admin Helpline Issue Queue state (filters, pagination, operator note drafts, errors)
+  const [helplineTickets, setHelplineTickets] = useState<HelplineTicketAdminResponse[]>([]);
+  const [helplineTotal, setHelplineTotal] = useState(0);
+  const [helplineStatusFilter, setHelplineStatusFilter] = useState<'ALL' | HelplineTicketStatus>('ALL');
+  const [helplineCategoryFilter, setHelplineCategoryFilter] = useState<string>('ALL');
+  const [helplineCursor, setHelplineCursor] = useState<string | null>(null);
+  const [helplineCursorStack, setHelplineCursorStack] = useState<(string | null)[]>([]);
+  const [helplineNextCursor, setHelplineNextCursor] = useState<string | null>(null);
+  const [helplineError, setHelplineError] = useState<string | null>(null);
+  const [helplineNoteDrafts, setHelplineNoteDrafts] = useState<Record<string, string>>({});
+  const [updatingTicketId, setUpdatingTicketId] = useState<string | null>(null);
 
   const handleAuthFailure = useCallback(
     (err: unknown): boolean => {
@@ -146,6 +158,28 @@ export function AdminControlCenter({
     return () => window.clearInterval(id);
   }, [isAutoAdvancing, needsAdminKey]);
 
+  const loadHelplineQueue = useCallback(async () => {
+    if (!hasAdminAccessConfigured()) return;
+    try {
+      setHelplineError(null);
+      const res = await apiClient.listAdminHelplineRequests({
+        status: helplineStatusFilter === 'ALL' ? undefined : helplineStatusFilter,
+        category: helplineCategoryFilter === 'ALL' ? undefined : helplineCategoryFilter,
+        limit: 8,
+        cursor: helplineCursor,
+      });
+      setHelplineTickets(res.tickets);
+      setHelplineTotal(res.total_matching);
+      setHelplineNextCursor(res.next_cursor ?? null);
+    } catch (err) {
+      if (!handleAuthFailure(err)) {
+        setHelplineError(
+          err instanceof Error ? err.message : 'Unable to load passenger helpline queue.'
+        );
+      }
+    }
+  }, [handleAuthFailure, helplineCategoryFilter, helplineCursor, helplineStatusFilter]);
+
   const loadFleet = useCallback(
     async (silent = false) => {
       if (!hasAdminAccessConfigured()) {
@@ -159,7 +193,7 @@ export function AdminControlCenter({
       setError(null);
       try {
         const simTimeIso = resolveSimTimeIso(timePreset, simOffsetMinutes);
-        const [data, natData, hlpData] = await Promise.all([
+        const [data, natData] = await Promise.all([
           apiClient.getAdminFleet(),
           apiClient.getNationalFleet({
             simTimeIso,
@@ -167,13 +201,11 @@ export function AdminControlCenter({
             search: debouncedSearch || undefined,
             limit: 80,
           }),
-          apiClient.listAdminHelplineRequests().catch(() => ({ status: 'OK' as const, tickets: [] })),
         ]);
         setNeedsAdminKey(false);
         setAuthError(null);
         setFleet(data);
         setNationalFleet(natData);
-        setHelplineTickets(hlpData.tickets);
         onThreatCountChange(natData.summary.threatened_connections_count);
       } catch (err) {
         if (!handleAuthFailure(err)) {
@@ -194,6 +226,10 @@ export function AdminControlCenter({
       timePreset,
     ]
   );
+
+  useEffect(() => {
+    void loadHelplineQueue();
+  }, [loadHelplineQueue]);
 
   // Fetch full stop-by-stop schedule when inspecting any train
   useEffect(() => {
@@ -226,11 +262,13 @@ export function AdminControlCenter({
     const intervalId = window.setInterval(() => {
       if (!document.hidden) {
         void loadFleet(true);
+        void loadHelplineQueue();
       }
     }, 20_000);
     const onVisibilityChange = () => {
       if (!document.hidden) {
         void loadFleet(true);
+        void loadHelplineQueue();
       }
     };
     document.addEventListener('visibilitychange', onVisibilityChange);
@@ -238,7 +276,7 @@ export function AdminControlCenter({
       window.clearInterval(intervalId);
       document.removeEventListener('visibilitychange', onVisibilityChange);
     };
-  }, [loadFleet, needsAdminKey]);
+  }, [loadFleet, loadHelplineQueue, needsAdminKey]);
 
   const handleSubmitAdminKey = async (e: FormEvent) => {
     e.preventDefault();
@@ -544,7 +582,8 @@ export function AdminControlCenter({
       {getStoredAdminKey() && (
         <div className="flex items-center justify-between rounded-xl border border-slate-200 bg-white px-4 py-2 text-xs text-slate-600">
           <span>
-            Simulated Fleet Mode · Auto-refresh active every 20s (paused when tab is hidden)
+            Admin Session Active (<code className="font-mono text-slate-700">X-Admin-Key</code>) ·
+            Auto-refresh every 20s (paused when tab is hidden)
           </span>
           <button
             type="button"
@@ -836,85 +875,222 @@ export function AdminControlCenter({
                   </div>
                 </div>
 
-                {/* Live Passenger Helpline Queue */}
-                <div className="space-y-2 border-t border-slate-100 pt-3">
+                {/* Zero-PII Passenger Helpline Issue Queue */}
+                <div className="space-y-2.5 border-t border-slate-100 pt-3">
                   <div className="flex items-center justify-between text-xs font-bold text-slate-900">
                     <span className="inline-flex items-center gap-1.5">
                       <Headphones className="h-3.5 w-3.5 text-emerald-700" />
-                      Passenger Helpline Queue
+                      Passenger Helpline Issue Queue
                     </span>
                     <span className="text-[11px] font-semibold text-slate-500">
-                      {helplineTickets.filter((t) => t.status !== 'RESOLVED').length} open
+                      {helplineTotal} matching
                     </span>
                   </div>
+
+                  {/* Status & Category Filters */}
+                  <div className="grid grid-cols-2 gap-1.5">
+                    <select
+                      aria-label="Filter helpline tickets by status"
+                      value={helplineStatusFilter}
+                      onChange={(e) => {
+                        setHelplineStatusFilter(e.target.value as 'ALL' | HelplineTicketStatus);
+                        setHelplineCursor(null);
+                        setHelplineCursorStack([]);
+                      }}
+                      className="px-2 py-1 text-[11px] rounded-lg border border-slate-200 bg-white text-slate-700"
+                    >
+                      <option value="ALL">All Statuses</option>
+                      <option value="OPEN">OPEN</option>
+                      <option value="ACKNOWLEDGED">ACKNOWLEDGED</option>
+                      <option value="RESOLVED">RESOLVED</option>
+                    </select>
+                    <select
+                      aria-label="Filter helpline tickets by category"
+                      value={helplineCategoryFilter}
+                      onChange={(e) => {
+                        setHelplineCategoryFilter(e.target.value);
+                        setHelplineCursor(null);
+                        setHelplineCursorStack([]);
+                      }}
+                      className="px-2 py-1 text-[11px] rounded-lg border border-slate-200 bg-white text-slate-700"
+                    >
+                      <option value="ALL">All Categories</option>
+                      <option value="MISSED_CONNECTION_TDR">Missed Connection / TDR</option>
+                      <option value="FOG_DELAY_ASSISTANCE">Fog Delay Assistance</option>
+                      <option value="GENERAL_SUPPORT">General Support</option>
+                    </select>
+                  </div>
+
+                  {helplineError && (
+                    <div
+                      role="alert"
+                      className="rounded-lg border border-red-200 bg-red-50 px-2.5 py-1.5 text-[11px] text-red-800"
+                    >
+                      {helplineError}
+                    </div>
+                  )}
+
                   {helplineTickets.length === 0 ? (
                     <div className="rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-[11px] text-slate-500">
-                      No active helpline callback tickets yet.
+                      No helpline issue tickets match the current filter.
                     </div>
                   ) : (
-                    <div className="space-y-2 max-h-48 overflow-y-auto pr-1">
-                      {helplineTickets.slice(0, 6).map((tk) => (
-                        <div
-                          key={tk.ticket_id}
-                          className="rounded-xl border border-slate-200 bg-slate-50/70 p-2.5 space-y-1.5 text-[11px]"
-                        >
-                          <div className="flex items-center justify-between gap-2">
-                            <span className="font-bold text-slate-900">
-                              {tk.ticket_id} · {tk.train_id || 'General'}
-                            </span>
-                            <span
-                              className={`px-2 py-0.5 rounded-full text-[9px] font-bold ${
-                                tk.status === 'RESOLVED'
-                                  ? 'bg-emerald-100 text-emerald-800'
-                                  : tk.status === 'ACKNOWLEDGED'
-                                    ? 'bg-amber-100 text-amber-900'
-                                    : 'bg-red-100 text-red-800'
-                              }`}
-                            >
-                              {tk.status}
-                            </span>
-                          </div>
-                          <div className="text-slate-600">
-                            {tk.category.replace(/_/g, ' ')} · {tk.contact_masked}
-                          </div>
-                          {tk.notes && <div className="text-slate-500 italic">{tk.notes}</div>}
-                          {tk.status !== 'RESOLVED' && (
-                            <div className="flex items-center gap-1.5 pt-0.5">
-                              {tk.status === 'OPEN' && (
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    void apiClient
-                                      .updateAdminHelplineRequest(tk.ticket_id, {
-                                        status: 'ACKNOWLEDGED',
-                                        operator_note: 'Operator reviewing delay / TDR options.',
-                                      })
-                                      .then(() => void loadFleet(true));
-                                  }}
-                                  className="px-2 py-0.5 rounded bg-amber-500 hover:bg-amber-600 text-white text-[10px] font-bold cursor-pointer"
+                    <div className="space-y-2 max-h-72 overflow-y-auto pr-1">
+                      {helplineTickets.map((tk) => {
+                        const ageMin = Math.max(
+                          0,
+                          Math.round((Date.now() - new Date(tk.created_at).getTime()) / 60_000)
+                        );
+                        const ageLabel =
+                          ageMin < 60
+                            ? `${ageMin}m ago`
+                            : ageMin < 1440
+                              ? `${Math.floor(ageMin / 60)}h ago`
+                              : `${Math.floor(ageMin / 1440)}d ago`;
+                        const draftNote =
+                          helplineNoteDrafts[tk.ticket_id] ?? tk.operator_note ?? '';
+                        const isBusy = updatingTicketId === tk.ticket_id;
+
+                        const submitTicketUpdate = (
+                          nextStatus: HelplineTicketStatus,
+                          fallbackNote: string
+                        ) => {
+                          setHelplineError(null);
+                          setUpdatingTicketId(tk.ticket_id);
+                          const finalNote = draftNote.trim() || fallbackNote;
+                          void apiClient
+                            .updateAdminHelplineRequest(tk.ticket_id, {
+                              status: nextStatus,
+                              operator_note: finalNote,
+                            })
+                            .then(() => loadHelplineQueue())
+                            .catch((err) => {
+                              if (!handleAuthFailure(err)) {
+                                setHelplineError(
+                                  err instanceof Error
+                                    ? err.message
+                                    : `Failed to update ticket ${tk.ticket_id}.`
+                                );
+                              }
+                            })
+                            .finally(() => setUpdatingTicketId(null));
+                        };
+
+                        return (
+                          <div
+                            key={tk.ticket_id}
+                            className="rounded-xl border border-slate-200 bg-slate-50/70 p-2.5 space-y-1.5 text-[11px]"
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="font-bold text-slate-900">
+                                {tk.ticket_id} · {tk.train_id || 'General'}
+                              </span>
+                              <div className="flex items-center gap-1.5">
+                                <span className="text-[10px] text-slate-500">{ageLabel}</span>
+                                <span
+                                  className={`px-2 py-0.5 rounded-full text-[9px] font-bold ${
+                                    tk.status === 'RESOLVED'
+                                      ? 'bg-emerald-100 text-emerald-800'
+                                      : tk.status === 'ACKNOWLEDGED'
+                                        ? 'bg-amber-100 text-amber-900'
+                                        : 'bg-red-100 text-red-800'
+                                  }`}
                                 >
-                                  Acknowledge
-                                </button>
-                              )}
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  void apiClient
-                                    .updateAdminHelplineRequest(tk.ticket_id, {
-                                      status: 'RESOLVED',
-                                      operator_note:
-                                        'Assisted via 139/14646 guidance and next-train options.',
-                                    })
-                                    .then(() => void loadFleet(true));
-                                }}
-                                className="px-2 py-0.5 rounded bg-emerald-600 hover:bg-emerald-700 text-white text-[10px] font-bold cursor-pointer"
-                              >
-                                Mark Resolved
-                              </button>
+                                  {tk.status}
+                                </span>
+                              </div>
                             </div>
-                          )}
-                        </div>
-                      ))}
+                            <div className="text-slate-600">
+                              {tk.category.replace(/_/g, ' ')}
+                              {tk.station_code ? ` · ${tk.station_code}` : ''} · {tk.dispatch_mode}
+                            </div>
+                            {tk.notes && <div className="text-slate-600 italic">{tk.notes}</div>}
+                            {tk.operator_note && (
+                              <div className="rounded-lg bg-amber-50 border border-amber-200 px-2 py-1 text-[10px] text-amber-950">
+                                <strong>Operator Note:</strong> {tk.operator_note}
+                              </div>
+                            )}
+                            {tk.status !== 'RESOLVED' && (
+                              <div className="space-y-1.5 pt-1">
+                                <input
+                                  type="text"
+                                  value={draftNote}
+                                  maxLength={400}
+                                  onChange={(e) =>
+                                    setHelplineNoteDrafts((prev) => ({
+                                      ...prev,
+                                      [tk.ticket_id]: e.target.value,
+                                    }))
+                                  }
+                                  placeholder="Operator guidance note (visible to ticket holder)..."
+                                  className="w-full px-2 py-1 text-[10px] rounded-lg border border-slate-200 bg-white"
+                                />
+                                <div className="flex items-center gap-1.5">
+                                  {tk.status === 'OPEN' && (
+                                    <button
+                                      type="button"
+                                      disabled={isBusy}
+                                      onClick={() =>
+                                        submitTicketUpdate(
+                                          'ACKNOWLEDGED',
+                                          'Operator reviewing delay & 139/14646 guidance.'
+                                        )
+                                      }
+                                      className="px-2 py-0.5 rounded bg-amber-500 hover:bg-amber-600 disabled:opacity-50 text-white text-[10px] font-bold cursor-pointer"
+                                    >
+                                      Acknowledge
+                                    </button>
+                                  )}
+                                  <button
+                                    type="button"
+                                    disabled={isBusy}
+                                    onClick={() =>
+                                      submitTicketUpdate(
+                                        'RESOLVED',
+                                        'Assisted via official 139/14646 guidance and IRCTC TDR rules.'
+                                      )
+                                    }
+                                    className="px-2 py-0.5 rounded bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white text-[10px] font-bold cursor-pointer"
+                                  >
+                                    Mark Resolved
+                                  </button>
+                                </div>
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+
+                  {(helplineCursorStack.length > 0 || helplineNextCursor) && (
+                    <div className="flex items-center justify-between pt-1 text-[10px]">
+                      <button
+                        type="button"
+                        disabled={helplineCursorStack.length === 0}
+                        onClick={() => {
+                          const prevStack = [...helplineCursorStack];
+                          const prevCursor = prevStack.pop() ?? null;
+                          setHelplineCursorStack(prevStack);
+                          setHelplineCursor(prevCursor);
+                        }}
+                        className="px-2 py-1 rounded border border-slate-200 bg-white hover:bg-slate-50 disabled:opacity-40 font-semibold cursor-pointer"
+                      >
+                        Prev
+                      </button>
+                      <span className="text-slate-500">Page {helplineCursorStack.length + 1}</span>
+                      <button
+                        type="button"
+                        disabled={!helplineNextCursor}
+                        onClick={() => {
+                          if (!helplineNextCursor) return;
+                          setHelplineCursorStack((s) => [...s, helplineCursor]);
+                          setHelplineCursor(helplineNextCursor);
+                        }}
+                        className="px-2 py-1 rounded border border-slate-200 bg-white hover:bg-slate-50 disabled:opacity-40 font-semibold cursor-pointer"
+                      >
+                        Next
+                      </button>
                     </div>
                   )}
                 </div>

@@ -402,44 +402,51 @@ def audit_repository_fixtures() -> dict[str, Any]:
 
 
 def audit_national_schedule_fixtures() -> dict[str, Any]:
-    """Verify baseline predictor consistency across all national trains/sections."""
+    """Audit structural invariants across all national trains, stops, and fog flags."""
     from app.services.schedule_engine import get_schedule_index
 
     idx = get_schedule_index()
-    sanity_rows: list[dict[str, Any]] = []
+    total_sections = 0
+    zero_or_negative_sections = 0
+    non_ascending_stop_times = 0
+    invalid_days_mask_trains = 0
+    fog_corridor_stops = 0
     fog_corridor_sections = 0
+    total_stops = 0
 
     for train in idx.trains:
+        if len(train.days_mask) != 7 or any(ch not in "01" for ch in train.days_mask):
+            invalid_days_mask_trains += 1
         stops = train.stops
+        total_stops += len(stops)
+        for st in stops:
+            if st.arr_min > st.dep_min:
+                non_ascending_stop_times += 1
+            if st.is_fog_corridor:
+                fog_corridor_stops += 1
+
         for pos in range(1, len(stops)):
             prev_stop = stops[pos - 1]
             curr_stop = stops[pos]
-            sec_rt = max(1.0, float(curr_stop.arr_min - prev_stop.dep_min))
-            is_fog = bool(prev_stop.is_fog_corridor or curr_stop.is_fog_corridor)
-            if is_fog:
+            total_sections += 1
+            sec_rt = curr_stop.arr_min - prev_stop.dep_min
+            if curr_stop.arr_min < prev_stop.dep_min:
+                non_ascending_stop_times += 1
+            if sec_rt <= 0:
+                zero_or_negative_sections += 1
+            if prev_stop.is_fog_corridor or curr_stop.is_fog_corridor:
                 fog_corridor_sections += 1
-            sanity_rows.append(
-                {
-                    "section_id": f"{train.train_id}_{prev_stop.station_code}_{curr_stop.station_code}",
-                    "from_station": prev_stop.station_code,
-                    "to_station": curr_stop.station_code,
-                    "scheduled_runtime_minutes": sec_rt,
-                    "min_runtime_minutes": max(1.0, round(sec_rt * 0.85, 1)),
-                    "max_runtime_minutes": max(sec_rt * 1.4, sec_rt + 45.0),
-                    "train_type": train.train_type,
-                    "is_disruption_prone": is_fog,
-                    "is_fog_corridor": is_fog,
-                    TARGET_COLUMN: sec_rt,
-                }
-            )
 
-    baseline_national_check = evaluate_baseline_predictions(sanity_rows)
     return {
         "station_count": len(idx.stations),
         "train_count": len(idx.trains),
-        "total_sections": len(sanity_rows),
+        "total_stops": total_stops,
+        "total_sections": total_sections,
+        "zero_or_negative_sections": zero_or_negative_sections,
+        "non_ascending_stop_times": non_ascending_stop_times,
+        "invalid_days_mask_trains": invalid_days_mask_trains,
+        "fog_corridor_stops": fog_corridor_stops,
         "fog_corridor_sections": fog_corridor_sections,
-        "baseline_scheduled_consistency": baseline_national_check,
     }
 
 
@@ -456,13 +463,7 @@ if __name__ == "__main__":
                     "historical_sample_updates": summary["historical_sample_updates"],
                     "baseline_scheduled_consistency": summary["baseline_scheduled_consistency"].__dict__,
                 },
-                "national_schedule": {
-                    "station_count": national_summary["station_count"],
-                    "train_count": national_summary["train_count"],
-                    "total_sections": national_summary["total_sections"],
-                    "fog_corridor_sections": national_summary["fog_corridor_sections"],
-                    "baseline_scheduled_consistency": national_summary["baseline_scheduled_consistency"].__dict__,
-                },
+                "national_schedule_invariants": national_summary,
                 "active_predictor": "BASELINE",
                 "ml_status": "EXPERIMENTAL_NOT_TRAINED (no empirical multi-journey historical section dataset)",
             },

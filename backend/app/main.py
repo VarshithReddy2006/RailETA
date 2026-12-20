@@ -371,7 +371,13 @@ def create_app() -> FastAPI:
         allow_origins=[origin],
         allow_credentials=False,
         allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
-        allow_headers=["Accept", "Content-Type", "X-Admin-Key", "X-Request-ID"],
+        allow_headers=[
+            "Accept",
+            "Content-Type",
+            "X-Admin-Key",
+            "X-Request-ID",
+            "X-Ticket-Token",
+        ],
         expose_headers=["X-Request-ID"],
         max_age=600,
     )

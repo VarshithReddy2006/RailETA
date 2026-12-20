@@ -590,10 +590,10 @@ def submit_train_checkin(
             "train_id": clean_train,
             "station_code": snapped_code,
             "station_name": snapped_name,
-            "delay_minutes": body.reported_delay_minutes,
+            "delay_minutes": max(0, min(720, body.reported_delay_minutes)),
             "observed_at": observed_dt.isoformat(),
-            "source_type": "LIVE",
-            "source_name": "Passenger Station Check-in (GPS-Snapped)",
+            "source_type": "CROWDSOURCED",
+            "source_name": "Passenger Station Check-in (Crowdsourced / Unverified)",
         },
     )
 

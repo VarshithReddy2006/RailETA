@@ -236,7 +236,10 @@ def _checkin_to_live_update(
     *,
     retrieved_at: datetime,
 ) -> CanonicalUpdate | None:
-    """Convert a stored station-snapped passenger check-in into a CanonicalUpdate."""
+    """Convert a stored station-snapped passenger check-in into an unverified CROWDSOURCED update.
+
+    Rejects check-ins older than 90 minutes and clamps reported delay_minutes to [0, 720].
+    """
     station_code = str(checkin.get("station_code") or "").strip().upper()
     observed_raw = checkin.get("observed_at")
     if not station_code or not observed_raw:
@@ -246,7 +249,11 @@ def _checkin_to_live_update(
         if observed_dt.tzinfo is None or observed_dt.utcoffset() is None:
             observed_dt = observed_dt.replace(tzinfo=timezone.utc)
         observed_utc = observed_dt.astimezone(timezone.utc)
+        age_seconds = (retrieved_at - observed_utc).total_seconds()
+        if age_seconds > 90 * 60:
+            return None
         effective_retrieved = max(retrieved_at, observed_utc)
+        clamped_delay = max(0, min(720, int(checkin.get("delay_minutes", 0))))
         return normalize_update(
             {
                 "train_id": train_id.strip().upper(),
@@ -254,10 +261,10 @@ def _checkin_to_live_update(
                 "observed_at": observed_utc,
                 "scheduled_arrival": None,
                 "actual_or_reported_arrival": None,
-                "delay_minutes": int(checkin.get("delay_minutes", 0)),
-                "source_type": SourceType.LIVE.value,
+                "delay_minutes": clamped_delay,
+                "source_type": SourceType.CROWDSOURCED.value,
                 "source_name": str(
-                    checkin.get("source_name") or "Passenger Station Check-in (GPS-Snapped)"
+                    checkin.get("source_name") or "Passenger Station Check-in (Crowdsourced / Unverified)"
                 ),
                 "retrieved_at": effective_retrieved,
                 "quality_flags": [],
@@ -287,6 +294,7 @@ def _build_plan_response(
     sync_crossing_weather: bool = False,
     crossing_weather_eval: RouteSpaceTimeEvaluation | None = None,
     schedule_clock_anchored: bool = False,
+    passenger_reported_anchor: bool = False,
 ) -> tuple[JourneyPlanResponse, bool]:
     is_custom_route = False
     try:
@@ -361,7 +369,7 @@ def _build_plan_response(
                 latest_update = checkin_update
                 effective_delay = checkin_update.delay_minutes
                 provenance = compute_source_provenance([checkin_update], retrieved_at=now_utc)
-                warnings = []
+                warnings = ["PASSENGER_REPORTED_ANCHOR"]
                 if provenance.freshness == FreshnessStatus.STALE:
                     is_stale = True
                     warnings.append("STALE_OBSERVATION")
@@ -398,6 +406,8 @@ def _build_plan_response(
         warnings = list(applied.warnings)
         if schedule_clock_anchored and effective_anchor_station != first_station:
             warnings.append("SCHEDULE_CLOCK_ANCHORED")
+        if passenger_reported_anchor:
+            warnings.append("PASSENGER_REPORTED_ANCHOR")
         is_simulated = True
 
     effective_mode, mode_warnings = _resolve_effective_predictor_mode()
@@ -492,6 +502,7 @@ def plan_journey(
     crossing_weather_eval: RouteSpaceTimeEvaluation | None = None
     sync_crossing_weather = False
     schedule_clock_anchored = False
+    passenger_reported_anchor = False
 
     if scenario is None:
         if body.apply_corridor_weather:
@@ -538,10 +549,19 @@ def plan_journey(
                 except RouteNotFoundError:
                     pass
 
-                if latest_checkin is not None:
-                    checkin_delay = int(latest_checkin.get("delay_minutes", 0))
-                    checkin_station = str(latest_checkin.get("station_code") or "").strip().upper()
-                    anchor_station_override = checkin_station or None
+                checkin_update = (
+                    _checkin_to_live_update(
+                        body.train_id,
+                        latest_checkin,
+                        retrieved_at=datetime.now(timezone.utc),
+                    )
+                    if latest_checkin is not None
+                    else None
+                )
+                if checkin_update is not None:
+                    checkin_delay = checkin_update.delay_minutes
+                    anchor_station_override = checkin_update.station_code or None
+                    passenger_reported_anchor = True
                     scenario_mode = "SIMULATED"
                     delay_arg = max(checkin_delay, geo_delay)
                     preset_id = (
@@ -623,6 +643,7 @@ def plan_journey(
             sync_crossing_weather=sync_crossing_weather,
             crossing_weather_eval=crossing_weather_eval,
             schedule_clock_anchored=schedule_clock_anchored,
+            passenger_reported_anchor=passenger_reported_anchor,
         )
     except RouteNotFoundError as exc:
         raise _http_error(404, "ROUTE_NOT_FOUND", str(exc)) from exc

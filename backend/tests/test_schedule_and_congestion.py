@@ -379,7 +379,7 @@ def test_checkin_reanchors_at_intermediate_station_in_auto_and_live_modes() -> N
         )
         assert chk.status_code == 200
 
-        # 1. Auto corridor mode re-anchors at the checked-in intermediate station
+        # 1. Auto corridor mode re-anchors at checked-in intermediate station with PASSENGER_REPORTED_ANCHOR
         auto_resp = client.post(
             "/v1/journeys/plan",
             json={
@@ -393,10 +393,11 @@ def test_checkin_reanchors_at_intermediate_station_in_auto_and_live_modes() -> N
         assert auto_resp.status_code == 200
         auto_plan = JourneyPlanResponse.model_validate(auto_resp.json())
         assert mid_stop.station_code in auto_plan.drivers[0].description
+        assert "PASSENGER_REPORTED_ANCHOR" in auto_plan.warnings
         mid_section = next(s for s in auto_plan.sections if s.station_code == mid_stop.station_code)
         assert mid_section.predicted_p10 == mid_section.predicted_p50 == mid_section.predicted_p90
 
-        # 2. Explicit LIVE mode uses the fresh GPS-snapped check-in with LIVE provenance
+        # 2. Explicit LIVE mode uses CROWDSOURCED provenance (never LIVE) + PASSENGER_REPORTED_ANCHOR warning
         live_resp = client.post(
             "/v1/journeys/plan",
             json={
@@ -409,12 +410,72 @@ def test_checkin_reanchors_at_intermediate_station_in_auto_and_live_modes() -> N
         )
         assert live_resp.status_code == 200
         live_plan = JourneyPlanResponse.model_validate(live_resp.json())
-        assert live_plan.source.type == SourceType.LIVE
+        assert live_plan.source.type == SourceType.CROWDSOURCED
         assert live_plan.source.freshness == FreshnessStatus.FRESH
+        assert "PASSENGER_REPORTED_ANCHOR" in live_plan.warnings
         assert mid_stop.station_code in live_plan.drivers[0].description
         live_mid = next(s for s in live_plan.sections if s.station_code == mid_stop.station_code)
         assert live_mid.delay_minutes_p50 == 22
         assert live_mid.predicted_p10 == live_mid.predicted_p50 == live_mid.predicted_p90
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_checkin_clamps_delay_and_ignores_stale_over_90_minutes() -> None:
+    from datetime import timedelta
+    from app.api.routes import _checkin_to_live_update, get_journey_repository
+    from app.main import app
+    from tests.test_b6_dynamodb_repo import FakeDynamoTable
+
+    repo = JourneyRepository(table=FakeDynamoTable("raileta-checkin-bounds"))
+    now_utc = datetime.now(timezone.utc)
+
+    # Delay > 720 clamps to 720, negative clamps to 0
+    over = _checkin_to_live_update(
+        "12728",
+        {"station_code": "HYB", "observed_at": (now_utc - timedelta(minutes=10)).isoformat(), "delay_minutes": 9999},
+        retrieved_at=now_utc,
+    )
+    assert over is not None and over.delay_minutes == 720
+
+    under = _checkin_to_live_update(
+        "12728",
+        {"station_code": "HYB", "observed_at": (now_utc - timedelta(minutes=10)).isoformat(), "delay_minutes": -50},
+        retrieved_at=now_utc,
+    )
+    assert under is not None and under.delay_minutes == 0
+
+    # Check-in older than 90 minutes is ignored
+    stale = _checkin_to_live_update(
+        "12728",
+        {"station_code": "HYB", "observed_at": (now_utc - timedelta(minutes=95)).isoformat(), "delay_minutes": 45},
+        retrieved_at=now_utc,
+    )
+    assert stale is None
+
+    # Save stale > 90 min check-in in repo -> plan_journey ignores it (stays DEFAULT +0 min)
+    app.dependency_overrides[get_journey_repository] = lambda: repo
+    try:
+        repo.save_train_checkin(
+            "12728",
+            now_utc - timedelta(minutes=95),
+            {"train_id": "12728", "station_code": "BZA", "delay_minutes": 60, "observed_at": (now_utc - timedelta(minutes=95)).isoformat()},
+        )
+        client = TestClient(app)
+        res = client.post(
+            "/v1/journeys/plan",
+            json={
+                "train_id": "12728",
+                "origin_station": "HYB",
+                "destination_station": "VSKP",
+                "journey_date": "2026-12-21",
+                "apply_corridor_weather": True,
+            },
+        )
+        assert res.status_code == 200
+        plan = JourneyPlanResponse.model_validate(res.json())
+        assert "PASSENGER_REPORTED_ANCHOR" not in plan.warnings
+        assert plan.drivers[0].impact_label == "+0 min"
     finally:
         app.dependency_overrides.clear()
 
@@ -452,6 +513,7 @@ def test_national_schedule_ml_consistency_audit() -> None:
     assert audit["train_count"] >= 5000
     assert audit["station_count"] >= 7000
     assert audit["total_sections"] >= 90000
-    metrics = audit["baseline_scheduled_consistency"]
-    assert metrics.mae_p50_minutes == 0.0
-    assert metrics.interval_coverage_p10_p90 == 1.0
+    assert audit["zero_or_negative_sections"] == 0
+    assert audit["non_ascending_stop_times"] == 0
+    assert audit["invalid_days_mask_trains"] == 0
+    assert audit["fog_corridor_stops"] > 0

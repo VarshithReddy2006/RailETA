@@ -1,25 +1,38 @@
-"""Public & Admin routes for the Working Indian Railways Helpline."""
+"""Public & Admin routes for Official Railway Helpline & Zero-PII Assistance Queue."""
 
 from __future__ import annotations
 
 import logging
+import os
 import threading
 import time
+from typing import Any, Callable
 
-from fastapi import APIRouter, Depends, Query, Request
+import boto3
+from fastapi import APIRouter, Depends, Header, Query, Request
 
 from app.api.admin_routes import require_admin_key
-from app.api.routes import _http_error, get_journey_repository, get_sns_publisher
+from app.api.routes import _http_error, get_journey_repository
 from app.db import JourneyRepository
 from app.schemas import (
+    HelplineCategory,
     HelplineAdminUpdateRequest,
     HelplineDirectoryResponse,
     HelplineRequestCreate,
+    HelplineTicketAdminResponse,
+    HelplineTicketCreateResponse,
     HelplineTicketListResponse,
-    HelplineTicketResponse,
+    HelplineTicketPublicResponse,
+    HelplineTicketStatus,
     RiskBand,
 )
-from app.services.helpline_service import build_helpline_directory, dispatch_helpline_ticket
+from app.services.helpline_service import (
+    build_helpline_directory,
+    dispatch_helpline_ticket,
+    to_admin_ticket,
+    to_public_ticket,
+    verify_ticket_token,
+)
 
 logger = logging.getLogger("raileta.helpline")
 
@@ -33,19 +46,46 @@ _RATE_WINDOW_SECONDS = 600.0
 _MAX_TICKETS_PER_IP = 5
 _RATE_LOCK = threading.Lock()
 _REQUEST_TIMESTAMPS: dict[str, list[float]] = {}
+_HELPLINE_SNS_CACHE: dict[str, Any] = {}
+
+SnsPublishFn = Callable[[str, str], Any]
 
 
 def reset_helpline_rate_limit() -> None:
-    """Clear per-IP helpline ticket rate-limit state (for test isolation)."""
+    """Clear per-IP helpline ticket rate-limit state and cached SNS client (for tests)."""
     with _RATE_LOCK:
         _REQUEST_TIMESTAMPS.clear()
+    _HELPLINE_SNS_CACHE.clear()
+
+
+def get_helpline_sns_publisher() -> SnsPublishFn | None:
+    """Return a publisher for dedicated ``HELPLINE_SNS_TOPIC_ARN`` (never ``AlertsTopic``)."""
+    topic_arn = os.environ.get("HELPLINE_SNS_TOPIC_ARN", "").strip()
+    if not topic_arn:
+        return None
+    client = _HELPLINE_SNS_CACHE.get("default")
+    if client is None:
+        client = boto3.client("sns")
+        _HELPLINE_SNS_CACHE["default"] = client
+
+    def _publish(subject: str, message: str) -> dict[str, Any]:
+        return client.publish(TopicArn=topic_arn, Subject=subject, Message=message)
+
+    return _publish
 
 
 def _client_ip(request: Request) -> str:
-    forwarded = request.headers.get("x-forwarded-for", "").split(",")[0].strip()
-    if forwarded:
-        return forwarded
-    return request.client.host if request.client else "unknown"
+    """Resolve real caller IP from API Gateway sourceIp (never trusting X-Forwarded-For)."""
+    aws_event = request.scope.get("aws.event")
+    if isinstance(aws_event, dict):
+        src_ip = (
+            aws_event.get("requestContext", {})
+            .get("http", {})
+            .get("sourceIp")
+        )
+        if isinstance(src_ip, str) and src_ip.strip():
+            return src_ip.strip()
+    return request.client.host if request.client and request.client.host else "unknown"
 
 
 def _enforce_rate_limit(ip: str) -> None:
@@ -57,7 +97,7 @@ def _enforce_rate_limit(ip: str) -> None:
             raise _http_error(
                 429,
                 "HELPLINE_RATE_LIMITED",
-                "Too many helpline callback requests from this IP. Please dial 139 or 14646 directly.",
+                "Too many support tickets from this IP. Dial 139 or 14646 directly.",
             )
         recent.append(now)
         _REQUEST_TIMESTAMPS[ip] = recent
@@ -68,67 +108,75 @@ def get_helpline_directory(
     train_id: str | None = Query(default=None, max_length=20),
     station_code: str | None = Query(default=None, max_length=16),
     risk_band: RiskBand | None = Query(default=None),
-    pnr: str | None = Query(default=None, max_length=16),
 ) -> HelplineDirectoryResponse:
-    """Return official Indian Railways/IRCTC helplines + pre-filled offline 139 SMS commands."""
+    """Return official Indian Railways/IRCTC channels and offline 139 SMS templates."""
     return build_helpline_directory(
         train_id=train_id,
         station_code=station_code,
         risk_band=risk_band,
-        pnr=pnr,
     )
 
 
-@helpline_public_router.post("/v1/helpline/requests", response_model=HelplineTicketResponse)
+@helpline_public_router.post("/v1/helpline/requests", response_model=HelplineTicketCreateResponse)
 def create_helpline_request(
     request: Request,
     body: HelplineRequestCreate,
     repo: JourneyRepository = Depends(get_journey_repository),
-) -> HelplineTicketResponse:
-    """Create a tracked helpline support ticket and notify operators via AWS SNS."""
+) -> HelplineTicketCreateResponse:
+    """Create a zero-PII helpline issue ticket and return a one-time ownership token."""
     _enforce_rate_limit(_client_ip(request))
-    sns_pub = None
-    try:
-        sns_pub = get_sns_publisher()
-    except RuntimeError:
-        sns_pub = None
+    sns_pub = get_helpline_sns_publisher()
     return dispatch_helpline_ticket(repo, body, sns_publish=sns_pub)
 
 
-@helpline_public_router.get("/v1/helpline/requests/{ticket_id}", response_model=HelplineTicketResponse)
+@helpline_public_router.get(
+    "/v1/helpline/requests/{ticket_id}",
+    response_model=HelplineTicketPublicResponse,
+)
 def get_helpline_request_status(
     ticket_id: str,
+    x_ticket_token: str | None = Header(default=None, alias="X-Ticket-Token"),
     repo: JourneyRepository = Depends(get_journey_repository),
-) -> HelplineTicketResponse:
-    """Poll live status of a passenger helpline ticket."""
+) -> HelplineTicketPublicResponse:
+    """Poll status of a passenger issue ticket (requires matching ``X-Ticket-Token``)."""
     item = repo.get_helpline_ticket(ticket_id)
-    if item is None:
+    if item is None or not verify_ticket_token(item.get("access_token_hash"), x_ticket_token):
         raise _http_error(404, "TICKET_NOT_FOUND", f"Helpline ticket '{ticket_id}' was not found.")
-    return HelplineTicketResponse.model_validate(item)
+    return to_public_ticket(item)
 
 
 @helpline_admin_router.get("/helpline/requests", response_model=HelplineTicketListResponse)
 def list_admin_helpline_requests(
-    limit: int = Query(default=40, ge=1, le=100),
+    status: HelplineTicketStatus | None = Query(default=None),
+    category: HelplineCategory | None = Query(default=None),
+    limit: int = Query(default=20, ge=1, le=100),
+    cursor: str | None = Query(default=None, max_length=32),
     repo: JourneyRepository = Depends(get_journey_repository),
 ) -> HelplineTicketListResponse:
-    """List passenger helpline tickets in the Admin Operations Control Center."""
-    raw = repo.list_helpline_tickets(limit=limit)
+    """List passenger helpline issue tickets for Admin Operations with filter & pagination."""
+    raw_items, next_cursor, total_matching = repo.list_helpline_tickets(
+        status=status,
+        category=category,
+        limit=limit,
+        cursor=cursor,
+    )
     return HelplineTicketListResponse(
-        tickets=[HelplineTicketResponse.model_validate(t) for t in raw]
+        tickets=[to_admin_ticket(t) for t in raw_items],
+        next_cursor=next_cursor,
+        total_matching=total_matching,
     )
 
 
 @helpline_admin_router.patch(
     "/helpline/requests/{ticket_id}",
-    response_model=HelplineTicketResponse,
+    response_model=HelplineTicketAdminResponse,
 )
 def update_admin_helpline_request(
     ticket_id: str,
     body: HelplineAdminUpdateRequest,
     repo: JourneyRepository = Depends(get_journey_repository),
-) -> HelplineTicketResponse:
-    """Acknowledge or resolve a passenger helpline ticket with an operator note."""
+) -> HelplineTicketAdminResponse:
+    """Atomically acknowledge or resolve a passenger helpline ticket."""
     updated = repo.update_helpline_ticket_status(
         ticket_id,
         status=body.status,
@@ -137,4 +185,4 @@ def update_admin_helpline_request(
     if updated is None:
         raise _http_error(404, "TICKET_NOT_FOUND", f"Helpline ticket '{ticket_id}' was not found.")
     logger.info("helpline_ticket_updated ticket=%s status=%s", ticket_id, body.status)
-    return HelplineTicketResponse.model_validate(updated)
+    return to_admin_ticket(updated)

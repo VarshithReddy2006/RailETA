@@ -5,6 +5,7 @@ import { apiClient } from '../../api/client';
 interface NavbarProps {
   roleMode: 'passenger' | 'admin';
   showAdminSwitcher: boolean;
+  isAdminUnlocked?: boolean;
   onChangeRole: (mode: 'passenger' | 'admin') => void;
   onLookupJourney: (journeyId: string) => void;
   onGoHome: () => void;
@@ -22,6 +23,7 @@ interface NavbarProps {
 export function Navbar({
   roleMode,
   showAdminSwitcher,
+  isAdminUnlocked = false,
   onChangeRole,
   onLookupJourney,
   onGoHome,
@@ -105,7 +107,8 @@ export function Navbar({
 
         {/* Right Controls: Admin Search + Bell + Add New Train OR Passenger Trip Loader */}
         {roleMode === 'admin' ? (
-          <div className="flex flex-wrap items-center gap-2">
+          isAdminUnlocked ? (
+            <div className="flex flex-wrap items-center gap-2">
             <div className="relative">
               <Search className="h-3.5 w-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
               <input
@@ -150,7 +153,12 @@ export function Navbar({
               <Plus className="h-3.5 w-3.5" />
               Add New Train
             </button>
-          </div>
+            </div>
+          ) : (
+            <span className="text-[11px] font-semibold px-2.5 py-1 rounded-full bg-slate-100 text-slate-600 border border-slate-200">
+              Admin Portal Locked
+            </span>
+          )
         ) : (
           <div className="flex flex-wrap items-center gap-1.5 sm:gap-2.5 w-full sm:w-auto">
             <button

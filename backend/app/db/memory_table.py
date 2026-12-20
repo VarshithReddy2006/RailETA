@@ -87,6 +87,57 @@ class InMemoryTable:
             self.items.pop(key, None)
         return {"ResponseMetadata": {"HTTPStatusCode": 200}}
 
+    def update_item(
+        self,
+        *,
+        Key: dict[str, str],
+        UpdateExpression: str,
+        ConditionExpression: Any | None = None,
+        ExpressionAttributeNames: dict[str, str] | None = None,
+        ExpressionAttributeValues: dict[str, Any] | None = None,
+        ReturnValues: str = "NONE",
+    ) -> dict[str, Any]:
+        names = ExpressionAttributeNames or {}
+        values = ExpressionAttributeValues or {}
+        with self._lock:
+            key = (Key["PK"], Key["SK"])
+            if ConditionExpression is not None:
+                if ConditionExpression != "attribute_exists(PK)":
+                    raise NotImplementedError(
+                        f"Unsupported ConditionExpression {ConditionExpression!r}"
+                    )
+                if key not in self.items:
+                    raise ClientError(
+                        {
+                            "Error": {
+                                "Code": "ConditionalCheckFailedException",
+                                "Message": "The conditional request failed",
+                            }
+                        },
+                        "UpdateItem",
+                    )
+            item = self.items[key]
+            expr = UpdateExpression.strip()
+            if not expr.upper().startswith("SET "):
+                raise NotImplementedError(f"Unsupported UpdateExpression {UpdateExpression!r}")
+            assignments = [part.strip() for part in expr[4:].split(",") if part.strip()]
+            for assign in assignments:
+                lhs, rhs = [x.strip() for x in assign.split("=", 1)]
+                val = clone_item(values[rhs])
+                segs = [names.get(s, s) for s in lhs.split(".")]
+                target: dict[str, Any] = item
+                for seg in segs[:-1]:
+                    child = target.get(seg)
+                    if not isinstance(child, dict):
+                        child = {}
+                        target[seg] = child
+                    target = child
+                target[segs[-1]] = val
+            out_item = clone_item(item)
+        if ReturnValues == "ALL_NEW":
+            return {"Attributes": out_item, "ResponseMetadata": {"HTTPStatusCode": 200}}
+        return {"ResponseMetadata": {"HTTPStatusCode": 200}}
+
     def query(
         self,
         *,

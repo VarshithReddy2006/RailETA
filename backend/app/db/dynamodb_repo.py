@@ -658,7 +658,7 @@ class JourneyRepository:
         *,
         ttl_seconds: int = 7 * 86400,
     ) -> dict[str, Any]:
-        """Persist a non-PII helpline callback/support ticket under ``HELPLINE#TICKETS``."""
+        """Persist a zero-PII helpline issue ticket under ``HELPLINE#TICKETS``."""
         clean_id = _require_identifier(ticket_id, "ticket_id")
         clean_payload = _normalize_timestamp_fields(_to_json_compatible(ticket_payload))
         if not isinstance(clean_payload, dict):
@@ -692,8 +692,15 @@ class JourneyRepository:
         payload = parsed.get("payload")
         return payload if isinstance(payload, dict) else None
 
-    def list_helpline_tickets(self, *, limit: int = 40) -> list[dict[str, Any]]:
-        """List recent non-expired helpline tickets ordered newest-first."""
+    def list_helpline_tickets(
+        self,
+        *,
+        status: str | None = None,
+        category: str | None = None,
+        limit: int = 20,
+        cursor: str | None = None,
+    ) -> tuple[list[dict[str, Any]], str | None, int]:
+        """List non-expired helpline tickets filtered by status/category with cursor pagination."""
         now_epoch = int(datetime.now(timezone.utc).timestamp())
         tickets: list[dict[str, Any]] = []
         query_kwargs: dict[str, Any] = {
@@ -707,14 +714,32 @@ class JourneyRepository:
                     continue
                 parsed = _from_dynamo_value(item)
                 payload = parsed.get("payload")
-                if isinstance(payload, dict):
-                    tickets.append(payload)
+                if not isinstance(payload, dict):
+                    continue
+                if status and str(payload.get("status") or "").upper() != status.upper():
+                    continue
+                if category and str(payload.get("category") or "").upper() != category.upper():
+                    continue
+                tickets.append(payload)
             last_key = response.get("LastEvaluatedKey")
             if not last_key:
                 break
             query_kwargs["ExclusiveStartKey"] = last_key
+
         tickets.sort(key=lambda t: str(t.get("created_at", "")), reverse=True)
-        return tickets[: max(1, limit)]
+        total = len(tickets)
+
+        start = 0
+        if cursor:
+            try:
+                start = max(0, int(cursor))
+            except ValueError:
+                start = 0
+
+        page_size = max(1, min(100, limit))
+        page = tickets[start : start + page_size]
+        next_cursor = str(start + page_size) if (start + page_size) < total else None
+        return page, next_cursor, total
 
     def update_helpline_ticket_status(
         self,
@@ -723,14 +748,41 @@ class JourneyRepository:
         status: str,
         operator_note: str = "",
     ) -> dict[str, Any] | None:
-        """Update status and operator note on an existing helpline ticket."""
-        existing = self.get_helpline_ticket(ticket_id)
-        if existing is None:
+        """Atomically update ticket status/operator note while preserving original TTL and token hash."""
+        clean_id = _require_identifier(ticket_id, "ticket_id")
+        now_iso = normalize_utc_iso()
+        try:
+            resp = self._table.update_item(
+                Key={"PK": "HELPLINE#TICKETS", "SK": f"TICKET#{clean_id}"},
+                ConditionExpression="attribute_exists(PK)",
+                UpdateExpression=(
+                    "SET #payload.#status = :status, "
+                    "#payload.#op_note = :note, "
+                    "#payload.#updated_at = :updated_at"
+                ),
+                ExpressionAttributeNames={
+                    "#payload": "payload",
+                    "#status": "status",
+                    "#op_note": "operator_note",
+                    "#updated_at": "updated_at",
+                },
+                ExpressionAttributeValues=_to_dynamo_value(
+                    {
+                        ":status": status,
+                        ":note": operator_note.strip() or None,
+                        ":updated_at": now_iso,
+                    }
+                ),
+                ReturnValues="ALL_NEW",
+            )
+        except ClientError as exc:
+            if exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+                return None
+            raise
+
+        attrs = _from_dynamo_value(resp.get("Attributes") or {})
+        now_epoch = int(datetime.now(timezone.utc).timestamp())
+        if self._is_expired(attrs, now_epoch):
             return None
-        updated = {
-            **existing,
-            "status": status,
-            "operator_note": operator_note.strip() or existing.get("operator_note") or "",
-            "updated_at": normalize_utc_iso(),
-        }
-        return self.save_helpline_ticket(ticket_id, updated)
+        payload = attrs.get("payload")
+        return payload if isinstance(payload, dict) else None

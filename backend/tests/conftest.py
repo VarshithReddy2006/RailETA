@@ -21,6 +21,7 @@ def isolate_persistence(monkeypatch: pytest.MonkeyPatch):
         "DYNAMODB_TABLE_NAME",
         "SNS_TOPIC_ARN",
         "SNS_ALERTS_TOPIC_ARN",
+        "HELPLINE_SNS_TOPIC_ARN",
         "AWS_LAMBDA_FUNCTION_NAME",
         "ADMIN_API_KEY",
     ):

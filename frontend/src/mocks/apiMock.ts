@@ -1,3 +1,5 @@
+import helplineFixture from '../data/railway_helplines.json';
+import { buildStaticHelplineDirectory, redactPiiText } from './helplineShared';
 import {
   haversineKm,
   loadIndiaRailData,
@@ -25,8 +27,11 @@ import type {
   HelplineAdminUpdateRequest,
   HelplineDirectoryResponse,
   HelplineRequestCreate,
+  HelplineTicketAdminResponse,
+  HelplineTicketCreateResponse,
   HelplineTicketListResponse,
-  HelplineTicketResponse,
+  HelplineTicketPublicResponse,
+  HelplineTicketStatus,
   JourneyCompareRequest,
   JourneyCompareResponse,
   JourneyPlanRequest,
@@ -608,145 +613,93 @@ export const mockApi = {
     trainId?: string;
     stationCode?: string;
     riskBand?: RiskBand;
-    pnr?: string;
   }): Promise<HelplineDirectoryResponse> {
-    const train = (params?.trainId || '12302').toUpperCase();
-    const station = (params?.stationCode || 'CNB').toUpperCase();
-    const pnr = (params?.pnr || '').replace(/\D/g, '') || '<10-digit-PNR>';
-    const isRisk =
-      params?.riskBand === 'AT_RISK' ||
-      params?.riskBand === 'HIGH_RISK' ||
-      params?.riskBand === 'DEPARTED';
-    return {
-      status: 'OK',
-      recommended_channel_id: isRisk ? '14646_irctc' : '139_emergency',
-      recommended_reason: isRisk
-        ? `Connection is ${params?.riskBand}: call IRCTC 14646 for Rule 13(3) TDR refund or 139 for platform assistance at ${station}.`
-        : `Dial 139 (Press 1 for Medical/Security, Press 2 for Enquiry, or * for Executive) near ${station}.`,
-      channels: [
-        {
-          id: '139_emergency',
-          name: 'RailMadad Emergency (Medical & Security)',
-          number: '139',
-          dial_uri: 'tel:139',
-          ivr_steps: ['Dial 139', 'Press 1 (Medical & Security Emergency)'],
-          availability: '24x7 · 12 Languages',
-          category: 'EMERGENCY',
-          description: 'Unified Indian Railways emergency & RPF helpline (182 merged into 139).',
-        },
-        {
-          id: '139_general',
-          name: 'RailMadad General Enquiry & Complaints',
-          number: '139',
-          dial_uri: 'tel:139',
-          ivr_steps: ['Dial 139', 'Press 2 (Enquiry) / Press 4 (Complaint) / Press * (Live Agent)'],
-          availability: '24x7 · 12 Languages',
-          category: 'ENQUIRY_COMPLAINT',
-          description: 'Live train arrival, wheelchair, coach maintenance & catering help.',
-        },
-        {
-          id: '14646_irctc',
-          name: 'IRCTC Ticket, TDR & Refund Care',
-          number: '14646',
-          dial_uri: 'tel:14646',
-          alt_number: '+91-8044647999',
-          email: 'etickets@irctc.co.in',
-          portal_url: 'https://equery.irctc.co.in',
-          ivr_steps: ['Dial 14646', 'Select TDR / Refund / E-Ticket Status'],
-          availability: '24x7 · Multilingual',
-          category: 'TDR_REFUND',
-          description: 'Official IRCTC helpline for missed-connection TDR refunds.',
-        },
-        {
-          id: '112_national',
-          name: 'National Emergency Support',
-          number: '112',
-          dial_uri: 'tel:112',
-          ivr_steps: ['Dial 112 for Police / Ambulance'],
-          availability: '24x7 Pan-India',
-          category: 'NATIONAL_EMERGENCY',
-          description: 'National Emergency Response Support System.',
-        },
-      ],
-      sms_commands: [
-        {
-          id: 'spot',
-          label: 'Live Running Status (Offline SMS)',
-          command_text: `SPOT ${train}`,
-          sms_uri: `sms:139?body=${encodeURIComponent(`SPOT ${train}`)}`,
-          description: `Send to 139 without internet for train ${train}.`,
-        },
-        {
-          id: 'ad',
-          label: 'Station Arrival/Departure (Offline SMS)',
-          command_text: `AD ${train} ${station}`,
-          sms_uri: `sms:139?body=${encodeURIComponent(`AD ${train} ${station}`)}`,
-          description: `Check timings of ${train} at ${station}.`,
-        },
-        {
-          id: 'pnr',
-          label: 'PNR Check (Offline SMS)',
-          command_text: `PNR ${pnr}`,
-          sms_uri: `sms:139?body=${encodeURIComponent(`PNR ${pnr}`)}`,
-          description: 'Send 10-digit PNR enquiry to 139.',
-        },
-      ],
-      railmadad_url: 'https://railmadad.indianrailways.gov.in',
-      irctc_equery_url: 'https://equery.irctc.co.in',
-      irctc_tdr_email: 'etickets@irctc.co.in',
-      mailto_tdr_uri: `mailto:etickets@irctc.co.in?subject=${encodeURIComponent(`Railway TDR Enquiry - Train ${train} (${station})`)}`,
-      prefilled_complaint_summary: `Train: ${train} | Station: ${station} | Issue: Assistance requested via RailETA.`,
-      spoken_script: `For train ${train} near ${station}, dial 139. Press 1 for emergency, Press 2 for enquiry, or Press star for an executive. For TDR refunds, call 14646.`,
-    };
+    return buildStaticHelplineDirectory(params);
   },
 
-  async createHelplineRequest(payload: HelplineRequestCreate): Promise<HelplineTicketResponse> {
+  async createHelplineRequest(
+    payload: HelplineRequestCreate
+  ): Promise<HelplineTicketCreateResponse> {
+    if ((payload as { category: string }).category === 'EMERGENCY_139_ESCALATION') {
+      throw new Error(
+        'For urgent medical or security emergencies, dial 139 (Press 1) or 112 directly instead of submitting a web ticket.'
+      );
+    }
     const id = `hlp_${Math.random().toString(16).slice(2, 12)}`;
+    const access_token = `tok_${Math.random().toString(36).slice(2)}${Math.random().toString(36).slice(2)}`;
     const now = new Date().toISOString();
-    const digits = payload.contact_value.replace(/\D/g, '');
-    const masked =
-      payload.contact_method === 'PHONE'
-        ? `+91******${digits.slice(-4) || '0000'}`
-        : payload.contact_value.replace(/^(.).+(@.+)$/, '$1***$2');
-    const ticket: HelplineTicketResponse = {
+    const safeNotes = redactPiiText((payload.notes ?? '').trim());
+    const cleanTrain = payload.train_id?.trim().toUpperCase() || null;
+    const cleanStation = payload.station_code?.trim().toUpperCase() || null;
+    const refundUrl = helplineFixture.portals.refund_rules_url;
+    const recommended_action =
+      payload.category === 'MISSED_CONNECTION_TDR'
+        ? `Dial 14646 or review official IRCTC refund/TDR deadlines (${refundUrl}). If using etickets@irctc.co.in, email from your IRCTC-registered address only.`
+        : `Your anonymous ticket was logged for operator guidance. For direct rail updates dial 139 or SMS 'SPOT ${cleanTrain ?? '<TRAIN-NO>'}' to 139.`;
+
+    const stored: MockStoredHelplineTicket = {
       ticket_id: id,
       status: 'OPEN',
       category: payload.category,
-      contact_method: payload.contact_method,
-      contact_masked: masked,
-      train_id: payload.train_id ?? null,
+      train_id: cleanTrain,
       journey_id: payload.journey_id ?? null,
-      station_code: payload.station_code ?? null,
-      notes: payload.notes ?? '',
-      recommended_action: 'Dial 139 (or 14646 for IRCTC TDR) while operator reviews your ticket.',
+      station_code: cleanStation,
+      notes: safeNotes,
+      recommended_action,
       dispatch_mode: 'OPERATOR_QUEUE',
       operator_note: null,
       created_at: now,
       updated_at: now,
+      access_token,
     };
     const existing = loadMockHelplineTickets();
-    saveMockHelplineTickets([ticket, ...existing]);
-    return ticket;
+    saveMockHelplineTickets([stored, ...existing]);
+    const { access_token: _tok, dispatch_mode: _dm, ...pub } = stored;
+    return { ...pub, access_token };
   },
 
-  async getHelplineRequest(ticketId: string): Promise<HelplineTicketResponse> {
+  async getHelplineRequest(
+    ticketId: string,
+    accessToken: string
+  ): Promise<HelplineTicketPublicResponse> {
     const found = loadMockHelplineTickets().find((t) => t.ticket_id === ticketId);
-    if (!found) throw new Error(`Ticket ${ticketId} not found.`);
-    return found;
+    if (!found || !accessToken || found.access_token !== accessToken.trim()) {
+      throw new Error(`Helpline ticket '${ticketId}' not found.`);
+    }
+    const { access_token: _tok, dispatch_mode: _dm, ...pub } = found;
+    return pub;
   },
 
-  async listAdminHelplineRequests(): Promise<HelplineTicketListResponse> {
-    return { status: 'OK', tickets: loadMockHelplineTickets() };
+  async listAdminHelplineRequests(params?: {
+    status?: HelplineTicketStatus | '';
+    category?: string;
+    limit?: number;
+    cursor?: string | null;
+  }): Promise<HelplineTicketListResponse> {
+    let items = loadMockHelplineTickets();
+    if (params?.status) {
+      items = items.filter((t) => t.status === params.status);
+    }
+    if (params?.category) {
+      items = items.filter((t) => t.category === params.category);
+    }
+    const total_matching = items.length;
+    const offset = params?.cursor ? Math.max(0, Number.parseInt(params.cursor, 10) || 0) : 0;
+    const limit = Math.max(1, Math.min(params?.limit ?? 20, 100));
+    const page = items.slice(offset, offset + limit);
+    const next_cursor = offset + limit < total_matching ? String(offset + limit) : null;
+    const tickets: HelplineTicketAdminResponse[] = page.map(({ access_token: _tok, ...rest }) => rest);
+    return { status: 'OK', tickets, next_cursor, total_matching };
   },
 
   async updateAdminHelplineRequest(
     ticketId: string,
     payload: HelplineAdminUpdateRequest
-  ): Promise<HelplineTicketResponse> {
+  ): Promise<HelplineTicketAdminResponse> {
     const list = loadMockHelplineTickets();
     const idx = list.findIndex((t) => t.ticket_id === ticketId);
     if (idx === -1) throw new Error(`Ticket ${ticketId} not found.`);
-    const updated: HelplineTicketResponse = {
+    const updated: MockStoredHelplineTicket = {
       ...list[idx],
       status: payload.status,
       operator_note: payload.operator_note,
@@ -754,11 +707,14 @@ export const mockApi = {
     };
     list[idx] = updated;
     saveMockHelplineTickets(list);
-    return updated;
+    const { access_token: _tok, ...adminTicket } = updated;
+    return adminTicket;
   },
 };
 
-function loadMockHelplineTickets(): HelplineTicketResponse[] {
+type MockStoredHelplineTicket = HelplineTicketAdminResponse & { access_token: string };
+
+function loadMockHelplineTickets(): MockStoredHelplineTicket[] {
   try {
     const raw = sessionStorage.getItem('raileta_mock_helpline_tickets');
     if (raw) return JSON.parse(raw);
@@ -768,7 +724,7 @@ function loadMockHelplineTickets(): HelplineTicketResponse[] {
   return [];
 }
 
-function saveMockHelplineTickets(tickets: HelplineTicketResponse[]) {
+function saveMockHelplineTickets(tickets: MockStoredHelplineTicket[]) {
   try {
     sessionStorage.setItem('raileta_mock_helpline_tickets', JSON.stringify(tickets));
   } catch {

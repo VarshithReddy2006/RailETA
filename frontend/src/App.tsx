@@ -35,6 +35,22 @@ function setUrlJourneyId(journeyId: string | null) {
   }
 }
 
+function syncAdminUrl(isAdmin: boolean) {
+  try {
+    const url = new URL(window.location.href);
+    url.searchParams.delete('mode');
+    if (isAdmin) {
+      url.pathname = '/admin';
+      url.searchParams.delete('journey');
+    } else if (url.pathname.startsWith('/admin')) {
+      url.pathname = '/';
+    }
+    window.history.replaceState({}, '', url.toString());
+  } catch {
+    // Ignore history API restrictions
+  }
+}
+
 export default function App() {
   const initialAdmin =
     typeof window !== 'undefined' &&
@@ -61,6 +77,7 @@ export default function App() {
   const [isHelplineOpen, setIsHelplineOpen] = useState(false);
 
   const showAdminSwitcher = adminAuthRevision >= 0 && isAdminSwitcherVisible();
+  const isAdminUnlocked = adminAuthRevision >= 0 && hasAdminAccessConfigured();
 
   const handlePlanJourney = async (payload: JourneyPlanRequest) => {
     setIsLoading(true);
@@ -106,13 +123,6 @@ export default function App() {
       void handleLookupJourney(initialId);
     }
   }, [handleLookupJourney]);
-
-  useEffect(() => {
-    if (roleMode !== 'admin' || !hasAdminAccessConfigured()) return;
-    void apiClient.getAdminWeather().catch(() => {
-      // AdminControlCenter surfaces 401/403 or load errors with full context
-    });
-  }, [roleMode, adminAuthRevision]);
 
   const handleSubscribeAlert = async (payload: AlertSubscriptionRequest) => {
     if (!journeyData) {
@@ -163,15 +173,18 @@ export default function App() {
       <Navbar
         roleMode={roleMode}
         showAdminSwitcher={showAdminSwitcher}
+        isAdminUnlocked={isAdminUnlocked}
         onChangeRole={(mode) => {
           setErrorMessage(null);
           setRoleMode(mode);
+          syncAdminUrl(mode === 'admin');
         }}
         onLookupJourney={(id) => void handleLookupJourney(id)}
         onGoHome={() => {
           setErrorMessage(null);
           setRoleMode('passenger');
           setView('setup');
+          syncAdminUrl(false);
           setUrlJourneyId(null);
         }}
         showHomeLink={view === 'dashboard'}
@@ -204,7 +217,10 @@ export default function App() {
               onCloseAddTrain={() => setIsAddTrainOpen(false)}
               onThreatCountChange={setThreatCount}
               onAdminAuthChange={() => setAdminAuthRevision((n) => n + 1)}
-              onExitAdmin={() => setRoleMode('passenger')}
+              onExitAdmin={() => {
+                setRoleMode('passenger');
+                syncAdminUrl(false);
+              }}
               focusThreatenedSignal={focusThreatenedSignal}
             />
           ) : view === 'voice' ? (

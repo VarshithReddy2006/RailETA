@@ -146,6 +146,15 @@ Resources:
         - Key: Project
           Value: RAILETA
 
+  HelplineOperatorTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub "${AWS::StackName}-helpline-operator"
+      DisplayName: "RailETA Helpline Operator Queue"
+      Tags:
+        - Key: Project
+          Value: RAILETA
+
   ApiFunctionRole:
     Type: AWS::IAM::Role
     Properties:
@@ -182,6 +191,11 @@ Resources:
                 Action:
                   - sns:Publish
                 Resource: !Ref AlertsTopic
+              - Sid: SnsPublishHelplineTopic
+                Effect: Allow
+                Action:
+                  - sns:Publish
+                Resource: !Ref HelplineOperatorTopic
               - Sid: CloudWatchLogsThisFunction
                 Effect: Allow
                 Action:
@@ -243,6 +257,9 @@ Resources:
         "POST /v1/voice/ask-text":
           ThrottlingBurstLimit: 10
           ThrottlingRateLimit: 5
+        "POST /v1/helpline/requests":
+          ThrottlingBurstLimit: 5
+          ThrottlingRateLimit: 2
       AccessLogSettings:
         DestinationArn: !GetAtt HttpApiAccessLogGroup.Arn
         Format: '{"requestId":"$context.requestId","routeKey":"$context.routeKey","status":"$context.status","integrationLatency":"$context.integrationLatency"}'
@@ -279,6 +296,7 @@ Resources:
           ALLOWED_ORIGIN: !Ref AllowedOrigin
           PREDICTOR_MODE: !Ref PredictorMode
           SNS_TOPIC_ARN: !Ref AlertsTopic
+          HELPLINE_SNS_TOPIC_ARN: !Ref HelplineOperatorTopic
           ADMIN_API_KEY: !Ref AdminApiKey
           SARVAM_API_KEY: !Ref SarvamApiKey
       Events:
@@ -309,6 +327,13 @@ Resources:
             ApiId: !Ref HttpApi
             Method: POST
             Path: /v1/voice/ask-text
+            PayloadFormatVersion: "2.0"
+        HelplineRequestsPost:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Method: POST
+            Path: /v1/helpline/requests
             PayloadFormatVersion: "2.0"
         ProxyAny:
           Type: HttpApi

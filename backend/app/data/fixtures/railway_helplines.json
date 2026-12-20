@@ -1,5 +1,6 @@
 {
-  "version": "1.0.0",
+  "version": "1.1.0",
+  "last_verified": "2026-12-20",
   "source": "Official Indian Railways, RailMadad & IRCTC Public Helplines",
   "channels": [
     {
@@ -7,10 +8,15 @@
       "name": "RailMadad Emergency (Medical & Security)",
       "number": "139",
       "dial_uri": "tel:139",
-      "ivr_steps": ["Dial 139", "Press 1 (Medical & Security Emergency)"],
-      "availability": "24x7 · 12 Indian Languages",
+      "ivr_steps": [
+        "Dial 139",
+        "Press 1 (Medical & Security Emergency)"
+      ],
+      "availability": "24x7 · Standard telecom call/SMS charges may apply",
       "category": "EMERGENCY",
-      "description": "Fast-track onboard medical aid, accident, security, and RPF assistance (legacy 182 merged into 139)."
+      "description": "Urgent onboard medical aid, accident, security, and railway protection assistance (182 merged into 139).",
+      "last_verified": "2026-12-20",
+      "source_url": "https://railmadad.indianrailways.gov.in"
     },
     {
       "id": "139_general",
@@ -19,41 +25,104 @@
       "dial_uri": "tel:139",
       "ivr_steps": [
         "Dial 139",
-        "Press 2 (Train Arrival/PNR Enquiry) or Press 4 (Coach/Catering Complaint)",
-        "Press * to speak directly with a call center executive"
+        "Press 2 (Train Arrival / PNR Enquiry)",
+        "Complaints / Executive options (menu may vary by zone)"
       ],
-      "availability": "24x7 · 12 Indian Languages",
+      "availability": "24x7 · Standard telecom call/SMS charges may apply",
       "category": "ENQUIRY_COMPLAINT",
-      "description": "Official single-window Indian Railways helpline for running status, wheelchair, catering, cleanliness, and vigilance."
+      "description": "Single-window Indian Railways helpline for running status, coach care, catering, and vigilance complaints.",
+      "last_verified": "2026-12-20",
+      "source_url": "https://railmadad.indianrailways.gov.in"
     },
     {
       "id": "14646_irctc",
       "name": "IRCTC Ticket, TDR & Refund Care",
       "number": "14646",
       "dial_uri": "tel:14646",
-      "alt_number": "+91-8044647999",
       "email": "etickets@irctc.co.in",
       "portal_url": "https://equery.irctc.co.in",
-      "ivr_steps": ["Dial 14646 (or +91-8044647999)", "Select TDR / Refund / E-Ticket Status"],
-      "availability": "24x7 · Multilingual",
+      "ivr_steps": [
+        "Dial 14646 (All-India official IRCTC helpline)",
+        "Email etickets@irctc.co.in from your registered email ID only",
+        "Or submit via https://equery.irctc.co.in"
+      ],
+      "availability": "24x7 · Standard telecom charges may apply",
       "category": "TDR_REFUND",
-      "description": "Official IRCTC helpline for missed-connection TDR claims (Rule 13(3)), >3h delayed train refunds, and online cancellations."
+      "description": "Official IRCTC support for missed-connection TDR filings, delayed-train refunds, and online booking issues.",
+      "last_verified": "2026-12-20",
+      "source_url": "https://www.irctc.co.in"
     },
     {
       "id": "112_national",
       "name": "National Emergency Support (ERSS)",
       "number": "112",
       "dial_uri": "tel:112",
-      "ivr_steps": ["Dial 112 for Police, Ambulance, or Fire"],
-      "availability": "24x7 Pan-India",
+      "ivr_steps": [
+        "Dial 112 for Police, Ambulance, or Fire"
+      ],
+      "availability": "24x7 Pan-India · Toll-free emergency",
       "category": "NATIONAL_EMERGENCY",
-      "description": "All-India emergency response backup outside railway premises or in critical distress."
+      "description": "All-India Emergency Response Support System backup.",
+      "last_verified": "2026-12-20",
+      "source_url": "https://112.gov.in"
     }
   ],
   "portals": {
     "railmadad_url": "https://railmadad.indianrailways.gov.in",
     "irctc_equery_url": "https://equery.irctc.co.in",
-    "irctc_tdr_email": "etickets@irctc.co.in"
+    "irctc_tdr_email": "etickets@irctc.co.in",
+    "refund_rules_url": "https://contents.irctc.co.in/en/RefundCancellationRules.pdf"
   },
-  "sms_number": "139"
+  "sms_number": "139",
+  "station_std_codes": {
+    "NDLS": "011",
+    "DLI": "011",
+    "NZM": "011",
+    "ANVT": "011",
+    "DEE": "011",
+    "CSMT": "022",
+    "BCT": "022",
+    "MMCT": "022",
+    "LTT": "022",
+    "BDTS": "022",
+    "DR": "022",
+    "HWH": "033",
+    "SDAH": "033",
+    "KOAA": "033",
+    "SHM": "033",
+    "MAS": "044",
+    "MS": "044",
+    "TBM": "044",
+    "SBC": "080",
+    "YPR": "080",
+    "SMVB": "080",
+    "KJM": "080",
+    "BNC": "080",
+    "HYB": "040",
+    "SC": "040",
+    "KCG": "040",
+    "LPI": "040",
+    "CNB": "0512",
+    "PRYJ": "0532",
+    "DDU": "05412",
+    "LKO": "0522",
+    "PNBE": "0612",
+    "GHY": "0361",
+    "JP": "0141",
+    "ADI": "079",
+    "BPL": "0755",
+    "NGP": "0712",
+    "PUNE": "020",
+    "BZA": "0866",
+    "VSKP": "0891",
+    "TPTY": "0877",
+    "UBL": "0836",
+    "VSG": "0832",
+    "MAO": "0832",
+    "ERS": "0484",
+    "TVC": "0471",
+    "BBS": "0674",
+    "GAYA": "0631",
+    "DHN": "0326"
+  }
 }

@@ -1,4 +1,4 @@
-import { AlertTriangle, Database, Radio, Sparkles } from 'lucide-react';
+import { AlertTriangle, Database, Radio, Sparkles, Users } from 'lucide-react';
 import type { FreshnessStatus, SourceType } from '../../types/api';
 
 interface ProvenanceBadgeProps {
@@ -11,6 +11,10 @@ const SOURCE_STYLES: Record<SourceType, { bg: string; label: string }> = {
   LIVE: {
     bg: 'bg-emerald-50 text-emerald-800 border-emerald-200',
     label: 'LIVE',
+  },
+  CROWDSOURCED: {
+    bg: 'bg-indigo-50 text-indigo-800 border-indigo-200',
+    label: 'CROWDSOURCED (UNVERIFIED)',
   },
   HISTORICAL: {
     bg: 'bg-sky-50 text-sky-800 border-sky-200',
@@ -26,7 +30,13 @@ export function ProvenanceBadge({ sourceType, freshness, compact = false }: Prov
   const style = SOURCE_STYLES[sourceType];
 
   const Icon =
-    sourceType === 'LIVE' ? Radio : sourceType === 'HISTORICAL' ? Database : Sparkles;
+    sourceType === 'LIVE'
+      ? Radio
+      : sourceType === 'CROWDSOURCED'
+        ? Users
+        : sourceType === 'HISTORICAL'
+          ? Database
+          : Sparkles;
 
   return (
     <span className="inline-flex items-center gap-1.5">

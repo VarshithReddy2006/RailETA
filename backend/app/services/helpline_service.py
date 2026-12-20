@@ -1,13 +1,16 @@
-"""Official Indian Railways Helpline Directory & Zero-Cost AWS Support Dispatch."""
+"""Official Indian Railways Helpline Directory & Zero-PII AWS Issue Log."""
 
 from __future__ import annotations
 
 from datetime import datetime, timezone
 from functools import lru_cache
+import hashlib
+import hmac
 import json
 import logging
 from pathlib import Path
 import re
+import secrets
 from typing import Any
 from urllib.parse import quote
 import uuid
@@ -18,7 +21,9 @@ from app.schemas import (
     HelplineChannelItem,
     HelplineDirectoryResponse,
     HelplineRequestCreate,
-    HelplineTicketResponse,
+    HelplineTicketAdminResponse,
+    HelplineTicketCreateResponse,
+    HelplineTicketPublicResponse,
     OfflineSmsCommand,
     RiskBand,
 )
@@ -28,6 +33,10 @@ logger = logging.getLogger("raileta.helpline")
 
 _FIXTURE_PATH = Path(__file__).resolve().parents[1] / "data" / "fixtures" / "railway_helplines.json"
 
+_EMAIL_IN_TEXT_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
+_INDIAN_MOBILE_IN_TEXT_RE = re.compile(r"(?<!\d)(?:\+?91[\s-]?)?([6-9]\d{9})(?!\d)")
+_TEN_DIGIT_PNR_IN_TEXT_RE = re.compile(r"(?<!\d)\d{10}(?!\d)")
+
 
 @lru_cache(maxsize=1)
 def load_helpline_fixture() -> dict[str, Any]:
@@ -36,16 +45,31 @@ def load_helpline_fixture() -> dict[str, Any]:
 
 
 def mask_phone(raw_phone: str) -> str:
-    """Keep country prefix and last 4 digits only; never expose full mobile numbers."""
+    """Keep country prefix and last 4 digits only; never store or return full phone numbers."""
     digits = re.sub(r"\D", "", raw_phone)
     last4 = digits[-4:] if len(digits) >= 4 else "****"
     return f"+91******{last4}"
 
 
-def mask_contact(method: str, value: str) -> str:
-    if method == "EMAIL":
-        return mask_email(value)
-    return mask_phone(value)
+def redact_pii_text(text: str) -> str:
+    """Mask emails, Indian mobile numbers, and 10-digit PNRs inside free-text notes."""
+    if not text:
+        return ""
+    masked = _EMAIL_IN_TEXT_RE.sub(lambda m: mask_email(m.group(0)), text)
+    masked = _INDIAN_MOBILE_IN_TEXT_RE.sub(lambda m: mask_phone(m.group(1)), masked)
+    masked = _TEN_DIGIT_PNR_IN_TEXT_RE.sub(lambda m: f"******{m.group(0)[-4:]}", masked)
+    return masked
+
+
+def hash_ticket_token(token: str) -> str:
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+def verify_ticket_token(stored_hash: str | None, provided_token: str | None) -> bool:
+    if not stored_hash or not provided_token:
+        return False
+    candidate_hash = hash_ticket_token(provided_token.strip())
+    return hmac.compare_digest(stored_hash, candidate_hash)
 
 
 def _lookup_station_name(station_code: str | None) -> str | None:
@@ -63,41 +87,61 @@ def _lookup_station_name(station_code: str | None) -> str | None:
     return clean
 
 
+def lookup_station_std_code(station_code: str | None) -> str | None:
+    if not station_code:
+        return None
+    std_map = load_helpline_fixture().get("station_std_codes") or {}
+    return std_map.get(station_code.strip().upper())
+
+
 def build_helpline_directory(
     *,
     train_id: str | None = None,
     station_code: str | None = None,
     risk_band: RiskBand | None = None,
-    pnr: str | None = None,
 ) -> HelplineDirectoryResponse:
-    """Build context-aware official Indian Railways & IRCTC actions."""
+    """Build official Indian Railways & IRCTC actions without storing or querying PNR."""
     fixture = load_helpline_fixture()
     channels = [HelplineChannelItem.model_validate(c) for c in fixture["channels"]]
     portals = fixture["portals"]
 
-    clean_train = (train_id or "").strip().upper() or "12302"
-    clean_station = (station_code or "").strip().upper() or "CNB"
-    station_label = _lookup_station_name(clean_station) or clean_station
-    clean_pnr = re.sub(r"\D", "", pnr or "")
-    pnr_token = clean_pnr if len(clean_pnr) == 10 else "<10-digit-PNR>"
+    clean_train = (train_id or "").strip().upper()
+    clean_station = (station_code or "").strip().upper()
+    has_journey = bool(clean_train or clean_station)
+
+    train_token = clean_train or "<TRAIN-NO>"
+    std_code = lookup_station_std_code(clean_station) if clean_station else None
+    std_token = std_code or "<STD-CODE>"
+    station_label = _lookup_station_name(clean_station) if clean_station else None
 
     is_connection_trouble = risk_band in (RiskBand.AT_RISK, RiskBand.HIGH_RISK, RiskBand.DEPARTED)
     if is_connection_trouble:
         rec_id = "14646_irctc"
         rec_reason = (
-            f"Connection is {risk_band.value}: use IRCTC 14646 / TDR portal to protect your refund, "
-            f"or dial 139 for platform/rerouting enquiry at {station_label}."
+            f"Connection is {risk_band.value}: dial IRCTC 14646 or review cancellation & TDR rules "
+            f"({portals['refund_rules_url']}), or dial 139 for station enquiry"
+            + (f" near {station_label}." if station_label else ".")
+        )
+    elif has_journey:
+        rec_id = "139_emergency"
+        rec_reason = (
+            f"Unified Indian Railways helpline 139 covers live train enquiry, coach assistance, "
+            f"and Press 1 emergency help for {train_token}"
+            + (f" near {station_label}." if station_label else ".")
         )
     else:
         rec_id = "139_emergency"
         rec_reason = (
-            f"Unified Indian Railways helpline 139 covers live assistance, coach/catering help, "
-            f"and Press 1 medical/security near {station_label}."
+            "Plan a journey to pre-fill your train & station. Dial 139 for Railways help or 14646 for IRCTC booking/TDR support."
         )
 
-    spot_cmd = f"SPOT {clean_train}"
-    ad_cmd = f"AD {clean_train} {clean_station}"
-    pnr_cmd = f"PNR {pnr_token}"
+    spot_cmd = f"SPOT {train_token}"
+    ad_cmd = f"AD {train_token} {std_token}"
+    ad_description = (
+        f"Check arrival/departure of {train_token} using station STD code {std_code} ({station_label})."
+        if std_code and station_label
+        else "Replace <STD-CODE> with the station's telephone STD code (e.g. 011 Delhi, 0512 Kanpur, 040 Hyderabad), not the station letters."
+    )
 
     sms_commands = [
         OfflineSmsCommand(
@@ -105,52 +149,55 @@ def build_helpline_directory(
             label="Live Running Status (Offline SMS)",
             command_text=spot_cmd,
             sms_uri=f"sms:139?body={quote(spot_cmd)}",
-            description=f"Send to 139 without internet to get live location for train {clean_train}.",
+            description=(
+                f"Send to 139 without internet to check train {clean_train}."
+                if clean_train
+                else "Plan a journey to pre-fill, or replace <TRAIN-NO> with your 5-digit train number."
+            ),
         ),
         OfflineSmsCommand(
             id="ad",
             label="Station Arrival/Departure (Offline SMS)",
             command_text=ad_cmd,
             sms_uri=f"sms:139?body={quote(ad_cmd)}",
-            description=f"Check expected arrival/departure of {clean_train} at {station_label}.",
-        ),
-        OfflineSmsCommand(
-            id="pnr",
-            label="PNR & Berth Check (Offline SMS)",
-            command_text=pnr_cmd,
-            sms_uri=f"sms:139?body={quote(pnr_cmd)}",
-            description="Replace <10-digit-PNR> if needed and send to 139 from any phone.",
+            description=ad_description,
         ),
     ]
 
-    summary_lines = [
-        f"Train: {clean_train}",
-        f"Station / Hub: {station_label}",
+    summary_parts = [
+        f"Train: {clean_train}" if clean_train else "Train: (Plan a journey to pre-fill)",
+        f"Station / Hub: {station_label}" if station_label else "Station: (Not selected)",
     ]
     if risk_band is not None:
-        summary_lines.append(f"Connection Status: {risk_band.value} (Rule 13(3) TDR / Assistance)")
-    if len(clean_pnr) == 10:
-        summary_lines.append(f"PNR: {clean_pnr}")
-    summary_lines.append("Issue: Assistance requested via RailETA Winter Fog Advisor.")
-    prefilled_summary = " | ".join(summary_lines)
+        summary_parts.append(f"Connection Status: {risk_band.value}")
+    summary_parts.append("Issue: Assistance requested via RailETA.")
+    prefilled_summary = " | ".join(summary_parts)
 
-    mailto_subject = quote(f"Railway Assistance / TDR Enquiry - Train {clean_train} ({clean_station})")
+    mailto_subject = quote(
+        f"IRCTC TDR / Assistance - Train {train_token}"
+        + (f" ({station_label})" if station_label else "")
+    )
     mailto_body = quote(
-        "Hello IRCTC / Railway Support,\n\n"
-        f"Train Number: {clean_train}\n"
-        f"Station: {station_label}\n"
+        "Hello IRCTC Support (sent from my IRCTC-registered email ID),\n\n"
+        f"Train Number: {train_token}\n"
+        f"Station: {station_label or '<Station>'}\n"
         + (f"Connection Status: {risk_band.value}\n" if risk_band else "")
-        + "\nPlease assist with TDR / train delay guidance.\n"
+        + f"Refund / TDR Rules Reference: {portals['refund_rules_url']}\n\n"
+        "Please assist with TDR / train delay guidance.\n"
     )
     mailto_tdr_uri = f"mailto:{portals['irctc_tdr_email']}?subject={mailto_subject}&body={mailto_body}"
 
     spoken_script = (
-        f"To contact Indian Railways for train {clean_train} near {station_label}, "
-        f"dial 139. Press 1 for medical or security emergencies, Press 2 for train enquiry, "
-        f"or Press star to talk directly to an executive. For missed connection refunds, call 14646."
+        f"To contact Indian Railways"
+        + (f" for train {clean_train}" if clean_train else "")
+        + (f" near {station_label}" if station_label else "")
+        + ", dial 139. Press 1 for medical or security emergencies, Press 2 for train enquiry. "
+        "For IRCTC e-ticket and TDR refund questions, call 14646 or email etickets@irctc.co.in from your registered email ID."
     )
 
     return HelplineDirectoryResponse(
+        has_journey_context=has_journey,
+        resolved_std_code=std_code,
         recommended_channel_id=rec_id,
         recommended_reason=rec_reason,
         channels=channels,
@@ -158,6 +205,7 @@ def build_helpline_directory(
         railmadad_url=portals["railmadad_url"],
         irctc_equery_url=portals["irctc_equery_url"],
         irctc_tdr_email=portals["irctc_tdr_email"],
+        refund_rules_url=portals["refund_rules_url"],
         mailto_tdr_uri=mailto_tdr_uri,
         prefilled_complaint_summary=prefilled_summary,
         spoken_script=spoken_script,
@@ -169,21 +217,30 @@ def dispatch_helpline_ticket(
     req: HelplineRequestCreate,
     *,
     sns_publish=None,
-) -> HelplineTicketResponse:
-    """Create a non-PII helpline ticket in DynamoDB and notify operators via AWS SNS."""
+) -> HelplineTicketCreateResponse:
+    """Create a zero-PII helpline issue ticket in DynamoDB and return a one-time access token."""
     now_iso = normalize_utc_iso(datetime.now(timezone.utc))
     ticket_id = f"hlp_{uuid.uuid4().hex[:10]}"
+    access_token = secrets.token_urlsafe(24)
+    token_hash = hash_ticket_token(access_token)
+
     clean_train = req.train_id.strip().upper() if req.train_id and req.train_id.strip() else None
     clean_journey = req.journey_id.strip() if req.journey_id and req.journey_id.strip() else None
     clean_station = req.station_code.strip().upper() if req.station_code and req.station_code.strip() else None
-    masked = mask_contact(req.contact_method, req.contact_value)
+    safe_notes = redact_pii_text(req.notes.strip())
 
-    if req.category == "EMERGENCY_139_ESCALATION":
-        rec_action = "For urgent onboard medical/security help, also dial 139 and Press 1 (or 112) immediately."
-    elif req.category == "MISSED_CONNECTION_TDR":
-        rec_action = "Dial 14646 or file TDR on IRCTC within 3 hours of arrival (do not tap standard Cancel)."
+    refund_url = load_helpline_fixture()["portals"]["refund_rules_url"]
+    if req.category == "MISSED_CONNECTION_TDR":
+        rec_action = (
+            f"Dial 14646 or review official IRCTC refund/TDR deadlines ({refund_url}). "
+            "If using etickets@irctc.co.in, email from your IRCTC-registered address only."
+        )
     else:
-        rec_action = "RailETA Helpdesk logged your ticket; you can also send SMS 'SPOT " + (clean_train or "12302") + "' to 139."
+        spot_hint = f"SPOT {clean_train}" if clean_train else "SPOT <TRAIN-NO>"
+        rec_action = (
+            f"Your anonymous ticket was logged for operator guidance. For direct rail updates dial 139 "
+            f"or SMS '{spot_hint}' to 139."
+        )
 
     dispatch_mode = "OPERATOR_QUEUE"
     if sns_publish is not None:
@@ -194,8 +251,7 @@ def dispatch_helpline_ticket(
             f"Train: {clean_train or '-'}\n"
             f"Station: {clean_station or '-'}\n"
             f"Journey: {clean_journey or '-'}\n"
-            f"Contact ({req.contact_method}): {masked}\n"
-            f"Notes: {req.notes.strip() or 'None'}"
+            f"Notes (PII-redacted): {safe_notes or 'None'}"
         )
         try:
             sns_publish(subject, msg)
@@ -207,24 +263,33 @@ def dispatch_helpline_ticket(
         "ticket_id": ticket_id,
         "status": "OPEN",
         "category": req.category,
-        "contact_method": req.contact_method,
-        "contact_masked": masked,
         "train_id": clean_train,
         "journey_id": clean_journey,
         "station_code": clean_station,
-        "notes": req.notes.strip(),
+        "notes": safe_notes,
         "recommended_action": rec_action,
         "dispatch_mode": dispatch_mode,
         "operator_note": None,
+        "access_token_hash": token_hash,
         "created_at": now_iso,
         "updated_at": now_iso,
     }
     saved = repo.save_helpline_ticket(ticket_id, record)
     logger.info(
-        "helpline_ticket_created ticket=%s category=%s method=%s dispatch=%s",
+        "helpline_ticket_created ticket=%s category=%s dispatch=%s",
         ticket_id,
         req.category,
-        req.contact_method,
         dispatch_mode,
     )
-    return HelplineTicketResponse.model_validate(saved)
+    public_fields = {k: saved[k] for k in HelplineTicketPublicResponse.model_fields if k in saved}
+    return HelplineTicketCreateResponse.model_validate({**public_fields, "access_token": access_token})
+
+
+def to_public_ticket(raw: dict[str, Any]) -> HelplineTicketPublicResponse:
+    filtered = {k: raw[k] for k in HelplineTicketPublicResponse.model_fields if k in raw}
+    return HelplineTicketPublicResponse.model_validate(filtered)
+
+
+def to_admin_ticket(raw: dict[str, Any]) -> HelplineTicketAdminResponse:
+    filtered = {k: raw[k] for k in HelplineTicketAdminResponse.model_fields if k in raw}
+    return HelplineTicketAdminResponse.model_validate(filtered)

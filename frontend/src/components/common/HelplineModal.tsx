@@ -1,8 +1,10 @@
-import { useEffect, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 import QRCode from 'qrcode';
 import {
   AlertCircle,
+  AlertTriangle,
   CheckCircle2,
+  ClipboardList,
   Copy,
   ExternalLink,
   Headphones,
@@ -12,15 +14,20 @@ import {
   PhoneCall,
   QrCode,
   RefreshCw,
+  ShieldAlert,
+  Trash2,
   Volume2,
   X,
 } from 'lucide-react';
 import { apiClient } from '../../api/client';
+import {
+  buildPnrSmsCommand,
+  buildStaticHelplineDirectory,
+} from '../../mocks/helplineShared';
 import type {
   HelplineCategory,
-  HelplineContactMethod,
   HelplineDirectoryResponse,
-  HelplineTicketResponse,
+  HelplineTicketPublicResponse,
   RiskBand,
 } from '../../types/api';
 
@@ -33,6 +40,46 @@ interface HelplineModalProps {
   riskBand?: RiskBand;
 }
 
+interface StoredTicketRef {
+  ticket_id: string;
+  access_token: string;
+  train_id?: string | null;
+  category: HelplineCategory;
+  created_at: string;
+}
+
+const MY_TICKETS_STORAGE_KEY = 'raileta_my_helpline_tickets';
+
+function loadStoredTicketRefs(): StoredTicketRef[] {
+  try {
+    const raw = window.localStorage.getItem(MY_TICKETS_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(
+      (item): item is StoredTicketRef =>
+        Boolean(item && typeof item.ticket_id === 'string' && typeof item.access_token === 'string')
+    );
+  } catch {
+    return [];
+  }
+}
+
+function saveStoredTicketRefs(refs: StoredTicketRef[]): void {
+  try {
+    window.localStorage.setItem(MY_TICKETS_STORAGE_KEY, JSON.stringify(refs.slice(0, 25)));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+function defaultCategoryForRisk(riskBand?: RiskBand): HelplineCategory {
+  if (riskBand === 'HIGH_RISK' || riskBand === 'AT_RISK' || riskBand === 'DEPARTED') {
+    return 'MISSED_CONNECTION_TDR';
+  }
+  return 'FOG_DELAY_ASSISTANCE';
+}
+
 export function HelplineModal({
   isOpen,
   onClose,
@@ -41,42 +88,125 @@ export function HelplineModal({
   journeyId,
   riskBand,
 }: HelplineModalProps) {
-  const [tab, setTab] = useState<'official' | 'ticket'>('official');
-  const [directory, setDirectory] = useState<HelplineDirectoryResponse | null>(null);
+  const modalRef = useRef<HTMLDivElement>(null);
+  const previousFocusRef = useRef<HTMLElement | null>(null);
+
+  const [tab, setTab] = useState<'official' | 'ticket' | 'my_tickets'>('official');
+  const [directory, setDirectory] = useState<HelplineDirectoryResponse>(() =>
+    buildStaticHelplineDirectory({ trainId, stationCode, riskBand })
+  );
   const [pnrInput, setPnrInput] = useState('');
+  const [debouncedPnrDigits, setDebouncedPnrDigits] = useState('');
   const [qrUri, setQrUri] = useState('tel:139');
-  const [qrLabel, setQrLabel] = useState('Dial 139 (Scan from Phone)');
+  const [qrLabel, setQrLabel] = useState('Dial 139 Indian Railways (Scan from Phone)');
   const [qrDataUrl, setQrDataUrl] = useState<string>('');
   const [copiedId, setCopiedId] = useState<string | null>(null);
-  const [loadError, setLoadError] = useState<string | null>(null);
+  const [syncNote, setSyncNote] = useState<string | null>(null);
 
-  // Support ticket form state
-  const [category, setCategory] = useState<HelplineCategory>(
-    riskBand === 'HIGH_RISK' || riskBand === 'AT_RISK'
-      ? 'MISSED_CONNECTION_TDR'
-      : 'FOG_DELAY_ASSISTANCE'
-  );
-  const [contactMethod, setContactMethod] = useState<HelplineContactMethod>('PHONE');
-  const [contactValue, setContactValue] = useState('');
+  // Anonymous issue ticket form state (Option B: zero PII)
+  const [category, setCategory] = useState<HelplineCategory>(() => defaultCategoryForRisk(riskBand));
   const [notes, setNotes] = useState('');
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [ticketError, setTicketError] = useState<string | null>(null);
-  const [activeTicket, setActiveTicket] = useState<HelplineTicketResponse | null>(null);
+  const [lastCreatedTicket, setLastCreatedTicket] = useState<HelplineTicketPublicResponse | null>(
+    null
+  );
 
+  // Passenger localStorage tracking state
+  const [savedRefs, setSavedRefs] = useState<StoredTicketRef[]>(() =>
+    typeof window !== 'undefined' ? loadStoredTicketRefs() : []
+  );
+  const [trackedTickets, setTrackedTickets] = useState<
+    Record<string, { data?: HelplineTicketPublicResponse; error?: string }>
+  >({});
+  const [isRefreshingTickets, setIsRefreshingTickets] = useState(false);
+
+  // Sync default ticket category whenever modal opens or riskBand changes (#11)
   useEffect(() => {
     if (!isOpen) return;
+    setCategory(defaultCategoryForRisk(riskBand));
+    setTicketError(null);
+  }, [isOpen, riskBand]);
+
+  // Escape-to-close + Tab focus trap + focus restoration (#18)
+  useEffect(() => {
+    if (!isOpen) return;
+    previousFocusRef.current = document.activeElement as HTMLElement | null;
+
+    const getFocusable = () => {
+      if (!modalRef.current) return [] as HTMLElement[];
+      return Array.from(
+        modalRef.current.querySelectorAll<HTMLElement>(
+          'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
+        )
+      ).filter((el) => el.offsetParent !== null || el === modalRef.current);
+    };
+
+    const focusTimer = window.setTimeout(() => {
+      const first = getFocusable()[0] ?? modalRef.current;
+      first?.focus();
+    }, 0);
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        onClose();
+        return;
+      }
+      if (e.key === 'Tab') {
+        const focusables = getFocusable();
+        if (focusables.length === 0) return;
+        const first = focusables[0];
+        const last = focusables[focusables.length - 1];
+        if (e.shiftKey) {
+          if (document.activeElement === first || !modalRef.current?.contains(document.activeElement)) {
+            e.preventDefault();
+            last.focus();
+          }
+        } else if (
+          document.activeElement === last ||
+          !modalRef.current?.contains(document.activeElement)
+        ) {
+          e.preventDefault();
+          first.focus();
+        }
+      }
+    };
+
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.clearTimeout(focusTimer);
+      document.removeEventListener('keydown', onKeyDown);
+      previousFocusRef.current?.focus?.();
+    };
+  }, [isOpen, onClose]);
+
+  // Immediate static fallback update + 400ms debounced backend directory sync (no PNR sent!) (#4, #14)
+  useEffect(() => {
+    if (!isOpen) return;
+    const fallback = buildStaticHelplineDirectory({ trainId, stationCode, riskBand });
+    setDirectory(fallback);
+    if (fallback.recommended_channel_id === '14646_irctc') {
+      setQrUri('tel:14646');
+      setQrLabel('Dial 14646 IRCTC TDR (Scan from Phone)');
+    } else {
+      setQrUri('tel:139');
+      setQrLabel('Dial 139 Indian Railways (Scan from Phone)');
+    }
+
     let cancelled = false;
-    setLoadError(null);
-    void apiClient
-      .getHelplineDirectory({
-        trainId,
-        stationCode,
-        riskBand,
-        pnr: pnrInput.trim() || undefined,
-      })
-      .then((res) => {
-        if (!cancelled) {
+    setSyncNote(null);
+    const timer = window.setTimeout(() => {
+      void apiClient
+        .getHelplineDirectory({
+          trainId,
+          stationCode,
+          riskBand,
+        })
+        .then((res) => {
+          if (cancelled) return;
           setDirectory(res);
+          setSyncNote(null);
           if (res.recommended_channel_id === '14646_irctc') {
             setQrUri('tel:14646');
             setQrLabel('Dial 14646 IRCTC TDR (Scan from Phone)');
@@ -84,17 +214,32 @@ export function HelplineModal({
             setQrUri('tel:139');
             setQrLabel('Dial 139 Indian Railways (Scan from Phone)');
           }
-        }
-      })
-      .catch((err) => {
-        if (!cancelled) {
-          setLoadError(err instanceof Error ? err.message : 'Unable to load helpline directory.');
-        }
-      });
+        })
+        .catch(() => {
+          if (!cancelled) {
+            setSyncNote('Using bundled offline official helpline directory (server unreachable).');
+          }
+        });
+    }, 400);
+
     return () => {
       cancelled = true;
+      window.clearTimeout(timer);
     };
-  }, [isOpen, trainId, stationCode, riskBand, pnrInput]);
+  }, [isOpen, trainId, stationCode, riskBand]);
+
+  // Debounce PNR input (400ms) and only activate when empty or 10 digits, purely client-side (#4)
+  useEffect(() => {
+    const clean = pnrInput.replace(/\D/g, '').slice(0, 10);
+    const timer = window.setTimeout(() => {
+      if (clean.length === 0 || clean.length === 10) {
+        setDebouncedPnrDigits(clean);
+      } else {
+        setDebouncedPnrDigits('');
+      }
+    }, 400);
+    return () => window.clearTimeout(timer);
+  }, [pnrInput]);
 
   useEffect(() => {
     if (!isOpen || !qrUri) return;
@@ -111,7 +256,54 @@ export function HelplineModal({
     };
   }, [isOpen, qrUri]);
 
+  const refreshSavedTickets = useCallback(async () => {
+    const refs = loadStoredTicketRefs();
+    setSavedRefs(refs);
+    if (refs.length === 0) return;
+    setIsRefreshingTickets(true);
+    try {
+      const results = await Promise.all(
+        refs.map(async (ref) => {
+          try {
+            const data = await apiClient.getHelplineRequest(ref.ticket_id, ref.access_token);
+            return [ref.ticket_id, { data }] as const;
+          } catch (err) {
+            return [
+              ref.ticket_id,
+              { error: err instanceof Error ? err.message : 'Unable to refresh ticket.' },
+            ] as const;
+          }
+        })
+      );
+      setTrackedTickets(Object.fromEntries(results));
+      if (lastCreatedTicket) {
+        const match = results.find(([id]) => id === lastCreatedTicket.ticket_id)?.[1];
+        if (match && 'data' in match && match.data) {
+          setLastCreatedTicket(match.data);
+        }
+      }
+    } finally {
+      setIsRefreshingTickets(false);
+    }
+  }, [lastCreatedTicket]);
+
+  // Poll My Tickets every 30s while modal is open (#13)
+  useEffect(() => {
+    if (!isOpen || savedRefs.length === 0) return;
+    void refreshSavedTickets();
+    const id = window.setInterval(() => {
+      if (!document.hidden) {
+        void refreshSavedTickets();
+      }
+    }, 30_000);
+    return () => window.clearInterval(id);
+  }, [isOpen, savedRefs.length, refreshSavedTickets]);
+
   if (!isOpen) return null;
+
+  const pnrDigitsCount = pnrInput.replace(/\D/g, '').length;
+  const pnrSmsCommand = buildPnrSmsCommand(debouncedPnrDigits);
+  const allSmsCommands = [...directory.sms_commands, pnrSmsCommand];
 
   const copyText = async (id: string, text: string) => {
     try {
@@ -124,7 +316,7 @@ export function HelplineModal({
   };
 
   const speakGuide = () => {
-    if (!directory || typeof window === 'undefined' || !('speechSynthesis' in window)) return;
+    if (typeof window === 'undefined' || !('speechSynthesis' in window)) return;
     window.speechSynthesis.cancel();
     const utter = new SpeechSynthesisUtterance(directory.spoken_script);
     utter.lang = 'en-IN';
@@ -134,19 +326,33 @@ export function HelplineModal({
 
   const handleSubmitTicket = async (e: FormEvent) => {
     e.preventDefault();
+    if (category === 'EMERGENCY_139_ESCALATION') return;
     setTicketError(null);
     setIsSubmitting(true);
     try {
       const created = await apiClient.createHelplineRequest({
         category,
-        contact_method: contactMethod,
-        contact_value: contactValue.trim(),
         train_id: trainId || null,
         journey_id: journeyId || null,
         station_code: stationCode || null,
         notes: notes.trim(),
       });
-      setActiveTicket(created);
+      const { access_token, ...publicTicket } = created;
+      const newRef: StoredTicketRef = {
+        ticket_id: created.ticket_id,
+        access_token,
+        train_id: created.train_id,
+        category: created.category,
+        created_at: created.created_at,
+      };
+      const updatedRefs = [newRef, ...loadStoredTicketRefs().filter((r) => r.ticket_id !== created.ticket_id)];
+      saveStoredTicketRefs(updatedRefs);
+      setSavedRefs(updatedRefs);
+      setTrackedTickets((prev) => ({
+        ...prev,
+        [created.ticket_id]: { data: publicTicket },
+      }));
+      setLastCreatedTicket(publicTicket);
     } catch (err) {
       setTicketError(err instanceof Error ? err.message : 'Failed to create helpline ticket.');
     } finally {
@@ -154,24 +360,29 @@ export function HelplineModal({
     }
   };
 
-  const handleRefreshTicket = async () => {
-    if (!activeTicket) return;
-    try {
-      const updated = await apiClient.getHelplineRequest(activeTicket.ticket_id);
-      setActiveTicket(updated);
-    } catch {
-      // keep existing state
-    }
+  const removeLocalTicket = (ticketId: string) => {
+    const next = loadStoredTicketRefs().filter((r) => r.ticket_id !== ticketId);
+    saveStoredTicketRefs(next);
+    setSavedRefs(next);
   };
+
+  const isEmergencyCategory = category === 'EMERGENCY_139_ESCALATION';
 
   return (
     <div
       role="dialog"
       aria-modal="true"
-      aria-label="Indian Railways Helpline 139 & IRCTC Support"
+      aria-label="Indian Railways Helpline 139 and IRCTC Support"
+      onClick={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
       className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4 backdrop-blur-xs"
     >
-      <div className="bg-white rounded-2xl border border-slate-200 shadow-2xl w-full max-w-3xl max-h-[90vh] flex flex-col overflow-hidden">
+      <div
+        ref={modalRef}
+        tabIndex={-1}
+        className="bg-white rounded-2xl border border-slate-200 shadow-2xl w-full max-w-3xl max-h-[90vh] flex flex-col overflow-hidden outline-none"
+      >
         {/* Header */}
         <div className="px-5 py-4 border-b border-slate-200 flex items-center justify-between gap-3 bg-slate-900 text-white">
           <div className="flex items-center gap-2.5">
@@ -183,7 +394,7 @@ export function HelplineModal({
                 Railway Helpline 139 &amp; IRCTC TDR Support
               </h2>
               <p className="text-[11px] text-slate-300">
-                100% Free Official Call, Offline 139 SMS, Desktop QR Bridge &amp; AWS Support Queue
+                Official 139 / 14646 / 112 Dial, Offline SMS, Desktop QR Bridge &amp; Zero-PII Issue Queue (standard telecom rates may apply)
               </p>
             </div>
           </div>
@@ -198,7 +409,7 @@ export function HelplineModal({
         </div>
 
         {/* Mode Tabs */}
-        <div className="px-5 pt-3 border-b border-slate-200 bg-slate-50 flex gap-2">
+        <div className="px-5 pt-3 border-b border-slate-200 bg-slate-50 flex flex-wrap gap-2">
           <button
             type="button"
             onClick={() => setTab('official')}
@@ -219,28 +430,44 @@ export function HelplineModal({
                 : 'border-transparent text-slate-500 hover:text-slate-800'
             }`}
           >
-            Request RailETA Support Ticket
+            Log Issue / Operator Guidance
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setTab('my_tickets');
+              void refreshSavedTickets();
+            }}
+            className={`px-3.5 py-2 text-xs font-bold rounded-t-xl border-b-2 transition-colors cursor-pointer inline-flex items-center gap-1.5 ${
+              tab === 'my_tickets'
+                ? 'border-slate-900 text-slate-900 bg-white'
+                : 'border-transparent text-slate-500 hover:text-slate-800'
+            }`}
+          >
+            <ClipboardList className="h-3.5 w-3.5" />
+            My Tickets ({savedRefs.length})
           </button>
         </div>
 
         {/* Scrollable Body */}
         <div className="p-5 overflow-y-auto space-y-5">
-          {loadError && (
-            <div
-              role="alert"
-              className="rounded-xl border border-red-200 bg-red-50 px-3.5 py-2.5 text-xs text-red-900 flex items-center gap-2"
-            >
+          {syncNote && (
+            <div className="rounded-xl border border-amber-200 bg-amber-50 px-3.5 py-2 text-[11px] text-amber-900 flex items-center gap-2">
               <AlertCircle className="h-4 w-4 shrink-0" />
-              {loadError}
+              {syncNote}
             </div>
           )}
 
-          {tab === 'official' && directory && (
+          {tab === 'official' && (
             <>
               {/* Recommended Guidance Banner */}
               <div className="rounded-xl border border-amber-200 bg-amber-50/80 p-3.5 flex flex-wrap items-center justify-between gap-2">
                 <div className="text-xs text-amber-950">
-                  <div className="font-bold">Recommended for Your Current Status</div>
+                  <div className="font-bold">
+                    {directory.has_journey_context
+                      ? 'Recommended for Your Current Journey'
+                      : 'Official Railways & IRCTC Quick Access'}
+                  </div>
                   <p className="mt-0.5 text-amber-900">{directory.recommended_reason}</p>
                 </div>
                 {typeof window !== 'undefined' && 'speechSynthesis' in window && (
@@ -264,7 +491,9 @@ export function HelplineModal({
                       <div
                         key={ch.id}
                         className={`rounded-xl border p-3.5 space-y-2 ${
-                          isRec ? 'border-slate-900 bg-slate-50/70 ring-1 ring-slate-900/10' : 'border-slate-200 bg-white'
+                          isRec
+                            ? 'border-slate-900 bg-slate-50/70 ring-1 ring-slate-900/10'
+                            : 'border-slate-200 bg-white'
                         }`}
                       >
                         <div className="flex flex-wrap items-center justify-between gap-2">
@@ -311,6 +540,17 @@ export function HelplineModal({
                             </span>
                           ))}
                         </div>
+                        <div className="text-[10px] text-slate-400 flex flex-wrap items-center justify-between gap-2">
+                          <span>Verified: {ch.last_verified}</span>
+                          <a
+                            href={ch.source_url}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="underline hover:text-slate-600 inline-flex items-center gap-1"
+                          >
+                            Official source <ExternalLink className="h-2.5 w-2.5" />
+                          </a>
+                        </div>
                       </div>
                     );
                   })}
@@ -344,28 +584,45 @@ export function HelplineModal({
                       Offline 139 SMS Commands (Works Without Mobile Internet)
                     </div>
                     <p className="text-[11px] text-slate-500">
-                      Pre-filled for train {trainId || '12302'}. Optionally enter 10-digit PNR:
+                      {trainId
+                        ? `Pre-filled for train ${trainId.toUpperCase()}${
+                            directory.resolved_std_code
+                              ? ` (STD ${directory.resolved_std_code} for ${stationCode?.toUpperCase()})`
+                              : stationCode
+                                ? ` near ${stationCode.toUpperCase()} — replace <STD-CODE> with telecom STD code`
+                                : ''
+                          }.`
+                        : 'Plan a journey to pre-fill train & station STD code, or enter a 10-digit PNR locally below:'}
                     </p>
                   </div>
-                  <input
-                    type="text"
-                    value={pnrInput}
-                    maxLength={10}
-                    onChange={(e) => setPnrInput(e.target.value.replace(/\D/g, ''))}
-                    placeholder="Optional 10-digit PNR"
-                    className="px-2.5 py-1.5 text-xs rounded-lg border border-slate-300 bg-white w-44"
-                  />
+                  <div className="flex flex-col items-end">
+                    <input
+                      type="text"
+                      inputMode="numeric"
+                      value={pnrInput}
+                      maxLength={10}
+                      onChange={(e) => setPnrInput(e.target.value.replace(/\D/g, '').slice(0, 10))}
+                      placeholder="10-digit PNR (local only)"
+                      aria-label="10-digit PNR for client-side SMS generation"
+                      className="px-2.5 py-1.5 text-xs rounded-lg border border-slate-300 bg-white w-48"
+                    />
+                    {pnrDigitsCount > 0 && pnrDigitsCount < 10 && (
+                      <span className="text-[10px] text-amber-700 mt-0.5">
+                        Enter all 10 digits ({pnrDigitsCount}/10)
+                      </span>
+                    )}
+                  </div>
                 </div>
 
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
-                  {directory.sms_commands.map((cmd) => (
+                  {allSmsCommands.map((cmd) => (
                     <div
                       key={cmd.id}
                       className="rounded-xl border border-slate-200 bg-white p-3 flex flex-col justify-between gap-2"
                     >
                       <div>
                         <div className="text-[11px] font-bold text-slate-900">{cmd.label}</div>
-                        <code className="block mt-1 px-2 py-1 rounded bg-slate-100 text-[11px] font-mono font-bold text-slate-900">
+                        <code className="block mt-1 px-2 py-1 rounded bg-slate-100 text-[11px] font-mono font-bold text-slate-900 break-all">
                           {cmd.command_text}
                         </code>
                         <p className="text-[10px] text-slate-500 mt-1">{cmd.description}</p>
@@ -406,7 +663,7 @@ export function HelplineModal({
                 </div>
               </div>
 
-              {/* Official Portals & 1-Click TDR Email */}
+              {/* Official Portals, Refund Rules PDF & TDR Email */}
               <div className="flex flex-wrap items-center justify-between gap-2.5 pt-1 border-t border-slate-200">
                 <div className="flex flex-wrap items-center gap-2">
                   <button
@@ -424,15 +681,25 @@ export function HelplineModal({
                   {directory.mailto_tdr_uri && (
                     <a
                       href={directory.mailto_tdr_uri}
+                      title="IRCTC responds only to emails sent from your registered email ID"
                       className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-800"
                     >
                       <Mail className="h-3.5 w-3.5" />
-                      Email IRCTC TDR Desk
+                      Email IRCTC TDR Desk (registered email ID only)
                     </a>
                   )}
                 </div>
 
                 <div className="flex flex-wrap items-center gap-2">
+                  <a
+                    href={directory.refund_rules_url}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 text-slate-800 text-xs font-semibold"
+                  >
+                    IRCTC TDR &amp; Refund Rules (PDF)
+                    <ExternalLink className="h-3.5 w-3.5" />
+                  </a>
                   <a
                     href={directory.railmadad_url}
                     target="_blank"
@@ -458,57 +725,58 @@ export function HelplineModal({
 
           {tab === 'ticket' && (
             <div className="space-y-4">
-              {activeTicket ? (
+              {lastCreatedTicket ? (
                 <div className="rounded-xl border border-emerald-200 bg-emerald-50/70 p-4 space-y-3">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex items-center gap-2">
                       <CheckCircle2 className="h-4 w-4 text-emerald-600" />
                       <span className="text-sm font-bold text-emerald-950">
-                        Ticket {activeTicket.ticket_id}
+                        Anonymous Issue Ticket Logged: {lastCreatedTicket.ticket_id}
                       </span>
                     </div>
                     <div className="flex items-center gap-2">
                       <span className="px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-white border border-emerald-300 text-emerald-900">
-                        Status: {activeTicket.status}
+                        Status: {lastCreatedTicket.status}
                       </span>
                       <button
                         type="button"
-                        onClick={() => void handleRefreshTicket()}
-                        className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-white border border-slate-200 text-[11px] font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
+                        onClick={() => setTab('my_tickets')}
+                        className="px-2.5 py-1 rounded-lg bg-slate-900 text-white text-[11px] font-semibold cursor-pointer"
                       >
-                        <RefreshCw className="h-3 w-3" />
-                        Refresh
+                        Track in My Tickets
                       </button>
                     </div>
                   </div>
                   <p className="text-xs text-emerald-900">
-                    Contact saved safely as <strong>{activeTicket.contact_masked}</strong> (Dispatch:{' '}
-                    {activeTicket.dispatch_mode}).
+                    Saved securely to this browser&apos;s <strong>My Tickets</strong> tab using a
+                    private access token (no phone number or email stored on RailETA servers).
                   </p>
                   <div className="rounded-lg bg-white border border-emerald-200 p-3 text-xs text-slate-800">
-                    <strong>Immediate Next Step:</strong> {activeTicket.recommended_action}
+                    <strong>Immediate Next Step:</strong> {lastCreatedTicket.recommended_action}
                   </div>
-                  {activeTicket.operator_note && (
+                  {lastCreatedTicket.operator_note && (
                     <div className="rounded-lg bg-amber-50 border border-amber-200 p-3 text-xs text-amber-950">
-                      <strong>Operator Update:</strong> {activeTicket.operator_note}
+                      <strong>Operator Update:</strong> {lastCreatedTicket.operator_note}
                     </div>
                   )}
                   <button
                     type="button"
                     onClick={() => {
-                      setActiveTicket(null);
+                      setLastCreatedTicket(null);
                       setNotes('');
                     }}
                     className="text-xs font-semibold text-slate-700 underline cursor-pointer"
                   >
-                    Submit another request
+                    Log another anonymous issue
                   </button>
                 </div>
               ) : (
                 <form onSubmit={(e) => void handleSubmitTicket(e)} className="space-y-3.5">
                   <p className="text-xs text-slate-600">
-                    Log a support request into RailETA&apos;s DynamoDB &amp; AWS SNS Helpdesk Queue so
-                    operators can assist alongside official 139/14646 channels.
+                    Log a zero-PII issue report into RailETA&apos;s Operator Guidance Queue (stored
+                    anonymously with a private ticket token in this browser — no phone number or
+                    email collected). Check updates anytime in <strong>My Tickets</strong> or dial
+                    official <strong>139 / 14646</strong> directly.
                   </p>
 
                   {ticketError && (
@@ -520,75 +788,200 @@ export function HelplineModal({
                     </div>
                   )}
 
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                    <div>
-                      <label className="block text-xs font-semibold text-slate-700 mb-1">
-                        Issue Category
-                      </label>
-                      <select
-                        value={category}
-                        onChange={(e) => setCategory(e.target.value as HelplineCategory)}
-                        className="w-full px-3 py-2 text-xs rounded-xl border border-slate-300 bg-white"
-                      >
-                        <option value="MISSED_CONNECTION_TDR">Missed Connection / IRCTC TDR Help</option>
-                        <option value="FOG_DELAY_ASSISTANCE">Winter Fog Delay / Platform Enquiry</option>
-                        <option value="EMERGENCY_139_ESCALATION">Urgent Medical / Security Escalation</option>
-                        <option value="GENERAL_SUPPORT">General Passenger Support</option>
-                      </select>
-                    </div>
-                    <div>
-                      <label className="block text-xs font-semibold text-slate-700 mb-1">
-                        Contact Channel
-                      </label>
-                      <select
-                        value={contactMethod}
-                        onChange={(e) => setContactMethod(e.target.value as HelplineContactMethod)}
-                        className="w-full px-3 py-2 text-xs rounded-xl border border-slate-300 bg-white"
-                      >
-                        <option value="PHONE">Phone Number (+91 Indian Mobile)</option>
-                        <option value="EMAIL">Email Address</option>
-                      </select>
-                    </div>
-                  </div>
-
                   <div>
-                    <label className="block text-xs font-semibold text-slate-700 mb-1">
-                      {contactMethod === 'PHONE' ? 'Indian Mobile Number' : 'Email Address'}
+                    <label
+                      htmlFor="helpline-category"
+                      className="block text-xs font-semibold text-slate-700 mb-1"
+                    >
+                      Issue Category
                     </label>
-                    <input
-                      type={contactMethod === 'PHONE' ? 'tel' : 'email'}
-                      required
-                      value={contactValue}
-                      onChange={(e) => setContactValue(e.target.value)}
-                      placeholder={
-                        contactMethod === 'PHONE' ? '+919876543210' : 'passenger@example.com'
-                      }
-                      className="w-full px-3 py-2 text-xs rounded-xl border border-slate-300"
-                    />
+                    <select
+                      id="helpline-category"
+                      value={category}
+                      onChange={(e) => setCategory(e.target.value as HelplineCategory)}
+                      className="w-full px-3 py-2 text-xs rounded-xl border border-slate-300 bg-white"
+                    >
+                      <option value="MISSED_CONNECTION_TDR">Missed Connection / IRCTC TDR Guidance</option>
+                      <option value="FOG_DELAY_ASSISTANCE">Winter Fog Delay / Platform Enquiry</option>
+                      <option value="GENERAL_SUPPORT">General Passenger Support</option>
+                      <option value="EMERGENCY_139_ESCALATION">
+                        Urgent Medical / Security Emergency (Dial 139 / 112)
+                      </option>
+                    </select>
                   </div>
 
-                  <div>
-                    <label className="block text-xs font-semibold text-slate-700 mb-1">
-                      Brief Note (Station, Coach, or Connection Question)
-                    </label>
-                    <textarea
-                      rows={2}
-                      value={notes}
-                      onChange={(e) => setNotes(e.target.value)}
-                      placeholder="Example: Crossing CNB in dense fog, need TDR timing confirmation..."
-                      className="w-full px-3 py-2 text-xs rounded-xl border border-slate-300"
-                    />
-                  </div>
+                  {isEmergencyCategory ? (
+                    <div
+                      role="alert"
+                      className="rounded-xl border-2 border-red-300 bg-red-50 p-4 space-y-3"
+                    >
+                      <div className="flex items-start gap-2.5 text-red-900">
+                        <ShieldAlert className="h-5 w-5 shrink-0 text-red-600 mt-0.5" />
+                        <div>
+                          <div className="text-xs font-extrabold uppercase tracking-wide">
+                            Do Not Wait for a Web Queue in an Emergency
+                          </div>
+                          <p className="text-xs mt-1">
+                            Web tickets cannot dispatch medical or security response. Dial{' '}
+                            <strong>139 (Press 1)</strong> for Railway Protection Force / onboard
+                            medical aid, or <strong>112</strong> for national emergency services.
+                          </p>
+                        </div>
+                      </div>
+                      <div className="flex flex-wrap gap-2">
+                        <a
+                          href="tel:139"
+                          className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-red-600 hover:bg-red-700 text-white text-xs font-bold"
+                        >
+                          <PhoneCall className="h-3.5 w-3.5" />
+                          Call 139 (Press 1)
+                        </a>
+                        <a
+                          href="tel:112"
+                          className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold"
+                        >
+                          <AlertTriangle className="h-3.5 w-3.5" />
+                          Call 112 Emergency
+                        </a>
+                      </div>
+                    </div>
+                  ) : (
+                    <>
+                      <div>
+                        <label
+                          htmlFor="helpline-notes"
+                          className="block text-xs font-semibold text-slate-700 mb-1"
+                        >
+                          Brief Non-PII Note (Station, Connection Train, or Question)
+                        </label>
+                        <textarea
+                          id="helpline-notes"
+                          rows={3}
+                          maxLength={400}
+                          value={notes}
+                          onChange={(e) => setNotes(e.target.value)}
+                          placeholder="Example: Delay near Kanpur Central in dense fog; checking alternate connection options..."
+                          className="w-full px-3 py-2 text-xs rounded-xl border border-slate-300"
+                        />
+                        <p className="text-[10px] text-slate-500 mt-1">
+                          Do not include phone numbers, emails, or 10-digit PNRs — any detected PII
+                          is redacted automatically before storage.
+                        </p>
+                      </div>
 
-                  <button
-                    type="submit"
-                    disabled={isSubmitting}
-                    className="w-full py-2.5 px-4 rounded-xl bg-slate-900 hover:bg-slate-800 disabled:opacity-60 text-white text-xs font-semibold flex items-center justify-center gap-2 cursor-pointer"
-                  >
-                    {isSubmitting && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
-                    Submit Helpline Support Ticket
-                  </button>
+                      <button
+                        type="submit"
+                        disabled={isSubmitting}
+                        className="w-full py-2.5 px-4 rounded-xl bg-slate-900 hover:bg-slate-800 disabled:opacity-60 text-white text-xs font-semibold flex items-center justify-center gap-2 cursor-pointer"
+                      >
+                        {isSubmitting && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                        Log Anonymous Issue Ticket
+                      </button>
+                    </>
+                  )}
                 </form>
+              )}
+            </div>
+          )}
+
+          {tab === 'my_tickets' && (
+            <div className="space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <div className="text-xs text-slate-600">
+                  Tickets logged in this browser are protected by per-ticket tokens and auto-refresh
+                  every 30s while this window is open.
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void refreshSavedTickets()}
+                  disabled={isRefreshingTickets || savedRefs.length === 0}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 disabled:opacity-50 text-xs font-semibold text-slate-700 cursor-pointer shrink-0"
+                >
+                  <RefreshCw className={`h-3.5 w-3.5 ${isRefreshingTickets ? 'animate-spin' : ''}`} />
+                  Refresh Now
+                </button>
+              </div>
+
+              {savedRefs.length === 0 ? (
+                <div className="rounded-xl border border-slate-200 bg-slate-50 p-6 text-center space-y-2">
+                  <p className="text-xs text-slate-600">
+                    No helpline issue tickets saved on this device yet.
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => setTab('ticket')}
+                    className="px-3.5 py-1.5 rounded-lg bg-slate-900 text-white text-xs font-semibold cursor-pointer"
+                  >
+                    Log an Issue Ticket
+                  </button>
+                </div>
+              ) : (
+                <div className="space-y-2.5">
+                  {savedRefs.map((ref) => {
+                    const entry = trackedTickets[ref.ticket_id];
+                    const tk = entry?.data;
+                    return (
+                      <div
+                        key={ref.ticket_id}
+                        className="rounded-xl border border-slate-200 bg-slate-50/70 p-3.5 space-y-2 text-xs"
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="font-bold text-slate-900">
+                            {ref.ticket_id} · {(tk?.train_id ?? ref.train_id) || 'General'}
+                          </div>
+                          <div className="flex items-center gap-2">
+                            <span
+                              className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
+                                tk?.status === 'RESOLVED'
+                                  ? 'bg-emerald-100 text-emerald-800'
+                                  : tk?.status === 'ACKNOWLEDGED'
+                                    ? 'bg-amber-100 text-amber-900'
+                                    : 'bg-slate-200 text-slate-800'
+                              }`}
+                            >
+                              {tk?.status ?? 'CHECKING...'}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => removeLocalTicket(ref.ticket_id)}
+                              title="Remove from local device history"
+                              className="p-1 rounded text-slate-400 hover:text-red-600 cursor-pointer"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </button>
+                          </div>
+                        </div>
+
+                        <div className="text-[11px] text-slate-600">
+                          {(tk?.category ?? ref.category).replace(/_/g, ' ')} · Created{' '}
+                          {new Date(tk?.created_at ?? ref.created_at).toLocaleString('en-IN')}
+                        </div>
+
+                        {entry?.error && (
+                          <div className="text-[11px] text-red-700">{entry.error}</div>
+                        )}
+
+                        {tk?.notes && (
+                          <div className="text-[11px] text-slate-700 bg-white rounded-lg border border-slate-200 px-2.5 py-1.5">
+                            {tk.notes}
+                          </div>
+                        )}
+
+                        {tk?.operator_note && (
+                          <div className="text-[11px] text-amber-950 bg-amber-50 rounded-lg border border-amber-200 px-2.5 py-1.5">
+                            <strong>Operator Note:</strong> {tk.operator_note}
+                          </div>
+                        )}
+
+                        {tk?.recommended_action && (
+                          <div className="text-[11px] text-slate-600">
+                            <strong>Guidance:</strong> {tk.recommended_action}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
               )}
             </div>
           )}

@@ -7,6 +7,7 @@ class SourceType(str, Enum):
     """Data provenance mode."""
 
     LIVE = "LIVE"
+    CROWDSOURCED = "CROWDSOURCED"
     HISTORICAL = "HISTORICAL"
     SIMULATED = "SIMULATED"
 
