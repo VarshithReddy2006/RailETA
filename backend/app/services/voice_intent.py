@@ -80,13 +80,32 @@ def _train_name_index() -> tuple[tuple[str, frozenset[str]], ...]:
     )
 
 
+@lru_cache(maxsize=1)
+def _national_train_name_index() -> tuple[tuple[str, frozenset[str]], ...]:
+    try:
+        from app.services.schedule_engine import get_schedule_index
+
+        return tuple(
+            (t.train_id, frozenset(_words(t.train_name)))
+            for t in get_schedule_index().trains
+            if t.train_id.isdigit()
+        )
+    except Exception:
+        return ()
+
+
 def resolve_train_name(name: str) -> str | None:
     """Match a spoken train name to a known train id. Returns None if absent or ambiguous."""
     wanted = _words(name)
     if not wanted:
         return None
     matches = [tid for tid, words in _train_name_index() if wanted <= words]
-    return matches[0] if len(matches) == 1 else None
+    if len(matches) == 1:
+        return matches[0]
+    if len(matches) > 1:
+        return None
+    nat_matches = [tid for tid, words in _national_train_name_index() if wanted <= words]
+    return nat_matches[0] if len(nat_matches) == 1 else None
 
 
 def _station_words(text: str) -> set[str]:

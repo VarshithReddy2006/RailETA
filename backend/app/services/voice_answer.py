@@ -67,14 +67,37 @@ def build_facts(
         if updates is None or not updates.updates:
             route = load_routes_fixture()["routes"].get(train_id) if train_id else None
             if route is not None and not str(train_id).startswith("DEMO-"):
+                stops = route.get("stops") or []
                 return {
                     "kind": "no_live_updates",
                     "train": train_id,
                     "train_name": route["train_name"],
                     "origin": route["origin_station"],
                     "destination": route["destination_station"],
+                    **({"departs_ist": stops[0]["scheduled_departure_hhmm"]} if stops and stops[0].get("scheduled_departure_hhmm") else {}),
+                    **({"arrives_ist": stops[-1]["scheduled_arrival_hhmm"]} if stops and stops[-1].get("scheduled_arrival_hhmm") else {}),
                     "data_source": SourceType.HISTORICAL.value,
                 }
+            if train_id:
+                try:
+                    from app.services.schedule_engine import get_schedule_index
+
+                    sched_train = get_schedule_index().by_id.get(str(train_id).strip().upper())
+                except Exception:
+                    sched_train = None
+                if sched_train is not None:
+                    dep0 = sched_train.stops[0].dep_hhmm or sched_train.stops[0].arr_hhmm if sched_train.stops else None
+                    arr1 = sched_train.stops[-1].arr_hhmm or sched_train.stops[-1].dep_hhmm if sched_train.stops else None
+                    return {
+                        "kind": "no_live_updates",
+                        "train": sched_train.train_id,
+                        "train_name": sched_train.train_name,
+                        "origin": sched_train.origin_station,
+                        "destination": sched_train.destination_station,
+                        **({"departs_ist": dep0} if dep0 else {}),
+                        **({"arrives_ist": arr1} if arr1 else {}),
+                        "data_source": SourceType.HISTORICAL.value,
+                    }
             return {"kind": "train_not_found", "train": train_id}
         latest = max(updates.updates, key=lambda u: u.observed_at)
         facts: dict[str, Any] = {
@@ -217,14 +240,19 @@ def template_answer(facts: dict[str, Any], language_code: str | None) -> str:
                 text += f" Expected at {facts['destination']}: {_late_en(facts['destination_delay_minutes'])}."
         return text + sim
     if kind == "no_live_updates":
+        sched_span = (
+            f" ({facts['departs_ist']}–{facts['arrives_ist']})"
+            if facts.get("departs_ist") and facts.get("arrives_ist")
+            else ""
+        )
         if hi:
             return (
                 f"ट्रेन {facts['train']} ({facts['train_name']}) {facts['origin']} से "
-                f"{facts['destination']} के बीच चलती है, लेकिन अभी कोई लाइव अपडेट उपलब्ध नहीं है।"
+                f"{facts['destination']}{sched_span} के बीच चलती है, लेकिन अभी कोई लाइव अपडेट उपलब्ध नहीं है।"
             )
         return (
             f"Train {facts['train']} ({facts['train_name']}) runs from {facts['origin']} to "
-            f"{facts['destination']}, but no live delay updates are available right now."
+            f"{facts['destination']}{sched_span}, but no live delay updates are available right now."
         )
     if kind == "train_not_found":
         return "मुझे इस ट्रेन की जानकारी नहीं मिली।" if hi else "I could not find information for that train."

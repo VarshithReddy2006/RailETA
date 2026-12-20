@@ -652,3 +652,15 @@ def test_alternatives_requires_alt_train_id_and_rejects_incoming_train_id():
 
     good = FakeSarvam(phrased="You can take Simhadri Express 17240 departing at 07:10.")
     assert phrase_answer(good, facts, "en-IN") == good.phrased
+
+
+def test_national_schedule_train_12513_resolves_in_voice(client):
+    use(FakeSarvam(
+        transcript="where is train 12513",
+        intent={"intent": "train_status", "train_number": "12513"},
+    ))
+    body = query(client).json()
+    assert body["train_id"] == "12513"
+    assert "12513" in body["answer_text"]
+    assert "not found" not in body["answer_text"].lower()
+    assert "no live delay updates" in body["answer_text"].lower()
