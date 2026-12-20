@@ -286,13 +286,12 @@ export function AdminControlCenter({
     if (selectedTrainDetail && selectedTrainDetail.train_id === selectedTrainId) {
       return selectedTrainDetail;
     }
-    const corridorHit = fleet?.trains.find((t) => t.train_id === selectedTrainId);
-    if (corridorHit) return corridorHit;
-
     const nt: NationalFleetTrainItem | undefined = nationalFleet?.trains.find(
       (t) => t.train_id === selectedTrainId
     );
-    if (!nt) return null;
+    if (!nt) {
+      return fleet?.trains.find((t) => t.train_id === selectedTrainId) ?? null;
+    }
 
     const nowMs = Date.now();
     const schedMs = nowMs + nt.eta_next_stop_min * 60_000;
@@ -598,7 +597,15 @@ export function AdminControlCenter({
             setTimePreset(preset);
           }}
           isAutoAdvancing={isAutoAdvancing}
-          onToggleAutoAdvance={() => setIsAutoAdvancing((v) => !v)}
+          onToggleAutoAdvance={() =>
+            setIsAutoAdvancing((v) => {
+              const next = !v;
+              if (next) {
+                setSimOffsetMinutes((m) => (m + 15) % (24 * 60));
+              }
+              return next;
+            })
+          }
         />
       )}
 

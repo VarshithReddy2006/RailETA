@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
-from typing import Literal
+from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, Query
 
@@ -12,6 +12,7 @@ from app.api.routes import _http_error, get_journey_repository
 from app.db import JourneyRepository
 from app.schemas import (
     CongestionHotspotItem,
+    ExplanationDriver,
     FleetTrainStatus,
     HourlyScheduleBucket,
     HourlyScheduleResponse,
@@ -62,6 +63,43 @@ schedule_admin_router = APIRouter(
 )
 
 checkin_public_router = APIRouter(tags=["checkins"])
+
+
+def _compute_national_train_metrics(
+    sched_spd: int,
+    ev: Any,
+    checkin: dict[str, Any] | None = None,
+) -> tuple[int, PaceStatus, int, RiskBand]:
+    """Compute unified speed, pace, delay, and risk for national fleet list & detail."""
+    if ev.weather_preset == ScenarioPresetId.SEVERE_FOG:
+        speed_kmh = max(22, round(sched_spd * 0.39))
+        pace = PaceStatus.FOG_CRAWL
+    elif (
+        ev.weather_preset == ScenarioPresetId.WINTER_FOG
+        or ev.congestion_severity != "NONE"
+        or ev.zone_delay_minutes >= 15
+    ):
+        speed_kmh = max(32, round(sched_spd * 0.66))
+        pace = PaceStatus.SLOW
+    elif ev.weather_preset == ScenarioPresetId.CLEAR and ev.zone_delay_minutes <= 3:
+        speed_kmh = min(125, sched_spd + 3)
+        pace = PaceStatus.FAST
+    else:
+        speed_kmh = sched_spd
+        pace = PaceStatus.NORMAL
+
+    total_delay = ev.zone_delay_minutes + ev.cascade_delay_minutes
+    if checkin is not None:
+        total_delay = max(total_delay, int(checkin.get("delay_minutes", total_delay)))
+
+    if ev.congestion_severity == "SEVERE" or total_delay >= 35:
+        risk = RiskBand.HIGH_RISK
+    elif ev.congestion_severity == "MODERATE" or total_delay >= 15:
+        risk = RiskBand.AT_RISK
+    else:
+        risk = RiskBand.SAFE
+
+    return speed_kmh, pace, total_delay, risk
 
 
 def _build_weather_grid_response(snap) -> WeatherGridResponse:
@@ -163,31 +201,7 @@ def get_national_fleet(
         tid = snap.train.train_id
         ev = eval_map[tid]
         sched_spd = snap.train.scheduled_speed_kmh
-
-        if ev.weather_preset == ScenarioPresetId.SEVERE_FOG:
-            speed_kmh = max(22, round(sched_spd * 0.39))
-            pace = PaceStatus.FOG_CRAWL
-        elif (
-            ev.weather_preset == ScenarioPresetId.WINTER_FOG
-            or ev.congestion_severity != "NONE"
-            or ev.zone_delay_minutes >= 15
-        ):
-            speed_kmh = max(32, round(sched_spd * 0.66))
-            pace = PaceStatus.SLOW
-        elif ev.weather_preset == ScenarioPresetId.CLEAR and ev.zone_delay_minutes <= 3:
-            speed_kmh = min(125, sched_spd + 3)
-            pace = PaceStatus.FAST
-        else:
-            speed_kmh = sched_spd
-            pace = PaceStatus.NORMAL
-
-        total_delay = ev.zone_delay_minutes + ev.cascade_delay_minutes
-        if ev.congestion_severity == "SEVERE" or total_delay >= 35:
-            risk = RiskBand.HIGH_RISK
-        elif ev.congestion_severity == "MODERATE" or total_delay >= 15:
-            risk = RiskBand.AT_RISK
-        else:
-            risk = RiskBand.SAFE
+        speed_kmh, pace, total_delay, risk = _compute_national_train_metrics(sched_spd, ev)
 
         if pace in (PaceStatus.SLOW, PaceStatus.FOG_CRAWL):
             moving_slow += 1
@@ -450,23 +464,75 @@ def get_national_train_detail(
             }
         )
 
-    # Set current progress based on ref_ist if active right now
+    # Set current progress and unified speed/delay/congestion metrics based on ref_ist if active
     snaps, _ = evaluate_active_national_trains(ref_ist)
     active_snap = next((s for s in snaps if s.train.train_id == clean_train), None)
     status = _evaluate_fleet_train(route, wx, today_date, is_custom=False)
     if active_snap is not None:
-        status = status.model_copy(
-            update={
-                "progress_pct": active_snap.progress_pct,
-                "current_lat": active_snap.current_lat,
-                "current_lng": active_snap.current_lng,
-                "current_station_code": active_snap.current_station_code,
-                "current_station_name": active_snap.current_station_name,
-                "next_station_code": active_snap.next_station_code,
-                "next_station_name": active_snap.next_station_name,
-                "current_segment": active_snap.current_segment,
-            }
+        grid = get_weather_grid(repo)
+        eval_map, _ = analyze_fleet_congestion(
+            snaps,
+            ref_ist=ref_ist,
+            grid=grid,
+            admin_override=admin_wx if has_override else None,
+            use_admin_override=use_override,
         )
+        ev = eval_map.get(clean_train)
+        checkin = repo.get_latest_train_checkin(clean_train)
+        updates: dict[str, Any] = {
+            "progress_pct": active_snap.progress_pct,
+            "current_lat": active_snap.current_lat,
+            "current_lng": active_snap.current_lng,
+            "current_station_code": active_snap.current_station_code,
+            "current_station_name": active_snap.current_station_name,
+            "next_station_code": active_snap.next_station_code,
+            "next_station_name": active_snap.next_station_name,
+            "current_segment": active_snap.current_segment,
+        }
+        if ev is not None:
+            sched_spd = active_snap.train.scheduled_speed_kmh
+            speed_kmh, pace, total_delay, risk = _compute_national_train_metrics(
+                sched_spd, ev, checkin=checkin
+            )
+            speed_delta_pct = round(((speed_kmh - sched_spd) / max(1, sched_spd)) * 100)
+            updates.update(
+                {
+                    "speed_kmh": speed_kmh,
+                    "scheduled_speed_kmh": sched_spd,
+                    "speed_delta_pct": speed_delta_pct,
+                    "pace_status": pace,
+                    "delay_minutes_p50": total_delay,
+                    "risk_band": risk,
+                    "is_in_fog_zone": ev.weather_preset
+                    in (ScenarioPresetId.WINTER_FOG, ScenarioPresetId.SEVERE_FOG),
+                    "drivers": [
+                        ExplanationDriver(
+                            factor="Location Geo-Weather",
+                            impact_label=ev.weather_summary,
+                            description=f"Open-Meteo spatial cell at {active_snap.current_segment}.",
+                        ),
+                        ExplanationDriver(
+                            factor="Headway / Congestion State",
+                            impact_label=(
+                                f"{ev.congestion_severity} ({ev.headway_gap_minutes}m gap)"
+                                if ev.congestion_severity != "NONE"
+                                else "CLEAR"
+                            ),
+                            description="Calculated from overlapping active schedule windows.",
+                        ),
+                        ExplanationDriver(
+                            factor="Total Delay & Check-in Offset",
+                            impact_label=f"+{total_delay} min",
+                            description=(
+                                f"Includes live check-in at {checkin.get('station_code')}."
+                                if checkin is not None
+                                else f"Next stop {active_snap.next_station_code} in {active_snap.eta_next_stop_min} min."
+                            ),
+                        ),
+                    ],
+                }
+            )
+        status = status.model_copy(update=updates)
     return status
 
 

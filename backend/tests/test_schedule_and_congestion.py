@@ -238,13 +238,23 @@ def test_time_based_train_spawn_and_removal_lifecycle() -> None:
     assert all(s.train.train_id != sample.train_id for s in snaps_arr)
     assert any(e.train_id == sample.train_id and e.event == "COMPLETED" for e in events_arr)
 
-    # Full stop-by-stop national detail endpoint works for any of the 5,197 trains
+    # Full stop-by-stop national detail endpoint matches national fleet telemetry for active trains
     client = TestClient(app)
-    detail = client.get(f"/v1/admin/fleet/national/{sample.train_id}")
+    sim_iso = dep_dt_iso = at_departure.isoformat()
+    nat = client.get("/v1/admin/fleet/national", params={"sim_time_iso": sim_iso, "search": sample.train_id})
+    assert nat.status_code == 200
+    nat_items = [t for t in nat.json()["trains"] if t["train_id"] == sample.train_id]
+    assert len(nat_items) == 1
+
+    detail = client.get(f"/v1/admin/fleet/national/{sample.train_id}", params={"sim_time_iso": dep_dt_iso})
     assert detail.status_code == 200
     parsed = FleetTrainStatus.model_validate(detail.json())
     assert parsed.train_id == sample.train_id
     assert len(parsed.sections) == len(sample.stops)
+    assert parsed.speed_kmh == nat_items[0]["speed_kmh"]
+    assert parsed.delay_minutes_p50 == nat_items[0]["delay_minutes_p50"]
+    assert parsed.pace_status.value == nat_items[0]["pace_status"]
+    assert parsed.risk_band.value == nat_items[0]["risk_band"]
 
 
 def test_compare_corridor_trains_and_section_crossing_weather() -> None:
