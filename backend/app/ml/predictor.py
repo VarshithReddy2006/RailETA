@@ -222,14 +222,17 @@ def _predict_ml_quantiles(
     min_rt: float,
     max_rt: float,
 ) -> SectionPrediction:
-    import pandas as pd  # type: ignore[import-untyped]
-
     features = _ml_feature_vector(ctx)
     feature_cols: list[str] = list(artifact.get("feature_columns") or features.keys())
-    frame = pd.DataFrame([{col: features[col] for col in feature_cols}])
-    for cat_col in artifact.get("categorical_columns", []):
-        if cat_col in frame.columns:
-            frame[cat_col] = frame[cat_col].astype("category")
+    try:
+        import pandas as pd  # type: ignore[import-untyped]
+
+        frame: Any = pd.DataFrame([{col: features[col] for col in feature_cols}])
+        for cat_col in artifact.get("categorical_columns", []):
+            if cat_col in frame.columns:
+                frame[cat_col] = frame[cat_col].astype("category")
+    except ImportError:
+        frame = [[features[col] for col in feature_cols]]
 
     models = artifact["models"]
     raw_p10 = float(models["q10"].predict(frame)[0])

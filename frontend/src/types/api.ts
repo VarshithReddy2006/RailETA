@@ -269,7 +269,6 @@ export interface VoiceQueryResponse {
   awaiting?: 'missed_station' | null;
   warnings: string[];
 }
-
 export interface HourlyScheduleBucket {
   hour: number;
   label: string;

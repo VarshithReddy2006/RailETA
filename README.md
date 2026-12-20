@@ -58,7 +58,8 @@ flowchart LR
 - **Route Delay Propagation (`backend/app/services/propagation.py`):** Runs **1,000-sample Monte Carlo simulations** across downstream route sections using pure Python standard-library math so Lambda stays fast and dependency-light. Monotonic quantiles (`p10 <= p50 <= p90`) are enforced at every section and at destination arrival.
 - **Active Predictor (`PREDICTOR_MODE=BASELINE`, `baseline-v1.0` in `backend/app/ml/predictor.py`):** Estimates section runtime quantiles from scheduled/historical section runtimes, dwell times, disruption/fog-corridor flags, and staleness uncertainty widening (`STALE_WIDENED_UNCERTAINTY`).
 - **LightGBM Quantile Pipeline (`backend/app/ml/train.py`):** Supports training `q10`/`q50`/`q90` quantile models with grouped chronological train/validation/test splits (preventing journey-level data leakage) and quantile-crossing repair. An automated dataset audit requires at least **50 distinct empirical journey groups** (`MIN_DISTINCT_JOURNEY_GROUPS = 50`) without duplicate rows; when empirical training data or LightGBM runtime dependencies are absent, the pipeline keeps `BASELINE` active and marks ML experimental rather than training on synthetic duplicates.
-- **Verification:** `audit_repository_fixtures()` verifies all 6 routes (91 total sections) with `0.0` min baseline scheduled consistency MAE and `1.0` P10–P90 coverage across fixtures. Full backend suite: `142` tests passing (`pytest backend/tests`).
+- **Explanation Engine (`backend/app/services/explanation.py`):** `generate_explanation()` produces at least **3 deterministic `ExplanationDriver` items** per forecast covering initial delay anchor, corridor disruption factor, dwell & downstream propagation, data provenance/freshness (including `STALE` uncertainty widening), and model method/limitations.
+- **Verification:** `audit_repository_fixtures()` verifies all 6 routes (91 total sections) with `0.0` min baseline scheduled consistency MAE and `1.0` P10–P90 coverage across fixtures. Full backend suite: `161` tests passing (`pytest backend/tests`).
 
 ---
 
@@ -153,5 +154,5 @@ Full deployment instructions for **AWS Amplify Hosting** (`frontend/`) and **AWS
 
 - **Bhanu Teja Gupta V** — Cloud Infra (SAM/IAM/DynamoDB/S3/SNS/Amplify), FastAPI Orchestration & Persistence
 - **Varshith Reddy** — React + TypeScript UI, Leaflet Live Map & Admin Control Center
-- **Shashank** — Section Predictor, Monte Carlo Delay Propagation & LightGBM Quantile Pipeline
+- **Shashank** — Section Predictor, Monte Carlo Delay Propagation, Explanation Engine & LightGBM Quantile Pipeline
 - **Trishank** — Data Ingestion, Provenance/Freshness, Connection Risk, Alternatives & Alert Logic
