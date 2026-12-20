@@ -63,6 +63,7 @@ export default function App() {
   const [view, setView] = useState<'setup' | 'dashboard' | 'voice'>('setup');
 
   const [journeyData, setJourneyData] = useState<JourneyPlanResponse | null>(null);
+  const [whatIfData, setWhatIfData] = useState<JourneyPlanResponse | null>(null);
   const [lastRequest, setLastRequest] = useState<JourneyPlanRequest | null>(null);
   const [lastLookupId, setLastLookupId] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState(false);
@@ -82,6 +83,7 @@ export default function App() {
   const handlePlanJourney = async (payload: JourneyPlanRequest) => {
     setIsLoading(true);
     setErrorMessage(null);
+    setWhatIfData(null);
     setLastRequest(payload);
     try {
       const res = await apiClient.planJourney(payload);
@@ -101,6 +103,7 @@ export default function App() {
     setErrorMessage(null);
     setLastLookupId(cleanId);
     setJourneyData(null);
+    setWhatIfData(null);
     setRoleMode('passenger');
     setView('dashboard');
     window.scrollTo({ top: 0, behavior: 'smooth' });
@@ -135,8 +138,11 @@ export default function App() {
     if (!journeyData) return;
     setErrorMessage(null);
     try {
-      const updated = await apiClient.simulateJourney(journeyData.journey_id, payload);
-      setJourneyData(updated);
+      const updated = await apiClient.simulateJourney(journeyData.journey_id, {
+        ...payload,
+        persist: false,
+      });
+      setWhatIfData(updated);
     } catch (err) {
       setErrorMessage(err instanceof Error ? err.message : 'Failed to simulate scenario.');
     }
@@ -147,6 +153,7 @@ export default function App() {
       throw new Error('No active journey for check-in.');
     }
     const res = await apiClient.submitTrainCheckin(journeyData.train_id, payload);
+    setWhatIfData(null);
     // Re-plan against the backend/mock repo so the stored passenger check-in re-anchors
     // the route with PASSENGER_REPORTED_ANCHOR and CROWDSOURCED provenance instead of
     // overwriting provenance with a What-If SIMULATED run.
@@ -255,13 +262,14 @@ export default function App() {
             />
           ) : (
             <DashboardPage
-              data={journeyData}
+              data={whatIfData ?? journeyData}
               isLoading={isLoading}
               errorMessage={errorMessage}
               onRetry={handleRetry}
               onGoHome={() => {
                 setErrorMessage(null);
                 setLastLookupId(null);
+                setWhatIfData(null);
                 setView('setup');
                 setUrlJourneyId(null);
               }}
@@ -269,6 +277,8 @@ export default function App() {
               onSimulate={handleSimulateJourney}
               onCheckin={handleTrainCheckin}
               onOpenHelpline={() => setIsHelplineOpen(true)}
+              isWhatIfActive={Boolean(whatIfData)}
+              onResetWhatIf={() => setWhatIfData(null)}
             />
           )}
         </Suspense>

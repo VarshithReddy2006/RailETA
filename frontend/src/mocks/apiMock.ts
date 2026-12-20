@@ -108,7 +108,8 @@ async function buildDynamicMockResponse(
   initialDelay: number,
   presetId: ScenarioPresetId = 'clear',
   simulateStale = false,
-  scenarioSource: 'DEFAULT' | 'ADMIN_BROADCAST' | 'USER' = 'DEFAULT'
+  scenarioSource: 'DEFAULT' | 'ADMIN_BROADCAST' | 'USER' = 'DEFAULT',
+  shouldPersist = true
 ): Promise<JourneyPlanResponse> {
   const dataset = await loadIndiaRailData();
   const origin = req.origin_station.trim().toUpperCase();
@@ -383,7 +384,9 @@ async function buildDynamicMockResponse(
     warnings,
   };
 
-  persistMockEntry(journeyId, req, response);
+  if (shouldPersist) {
+    persistMockEntry(journeyId, req, response);
+  }
   return response;
 }
 
@@ -517,7 +520,8 @@ export const mockApi = {
       req.delay_minutes,
       req.preset_id ?? 'winter_fog',
       req.simulate_stale ?? false,
-      'USER'
+      'USER',
+      req.persist !== false
     );
   },
 
