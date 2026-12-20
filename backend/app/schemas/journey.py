@@ -68,6 +68,7 @@ class SimulateRequest(FrozenSchemaModel):
     delay_minutes: int = Field(..., ge=0, le=1440)
     disruption_factor: float | None = Field(default=None, ge=0.5, le=5.0)
     simulate_stale: bool = False
+    persist: bool = True
 
 
 class ArrivalQuantiles(FrozenSchemaModel):

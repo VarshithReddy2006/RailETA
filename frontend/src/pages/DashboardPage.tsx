@@ -1,4 +1,4 @@
-import { AlertCircle, RefreshCw } from 'lucide-react';
+import { AlertCircle, RefreshCw, SlidersHorizontal } from 'lucide-react';
 import type {
   AlertSubscriptionRequest,
   AlertSubscriptionResponse,
@@ -28,6 +28,8 @@ interface DashboardPageProps {
   onSimulate: (payload: SimulateRequest) => Promise<void>;
   onCheckin: (payload: TrainCheckinRequest) => Promise<TrainCheckinResponse>;
   onOpenHelpline: () => void;
+  isWhatIfActive?: boolean;
+  onResetWhatIf?: () => void;
 }
 
 export function DashboardPage({
@@ -40,6 +42,8 @@ export function DashboardPage({
   onSimulate,
   onCheckin,
   onOpenHelpline,
+  isWhatIfActive = false,
+  onResetWhatIf,
 }: DashboardPageProps) {
   if (isLoading && !data) {
     return (
@@ -118,6 +122,30 @@ export function DashboardPage({
         </div>
       )}
 
+      {isWhatIfActive && (
+        <div
+          role="status"
+          className="rounded-xl border border-amber-300 bg-amber-50 px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs text-amber-950"
+        >
+          <span className="inline-flex items-center gap-2 font-medium">
+            <SlidersHorizontal className="h-4 w-4 text-amber-700 shrink-0" />
+            <span>
+              <strong>What-If Sandbox Preview:</strong> Temporary simulation shown below — your
+              saved prediction and Voice Assistant data are unchanged.
+            </span>
+          </span>
+          {onResetWhatIf && (
+            <button
+              type="button"
+              onClick={onResetWhatIf}
+              className="px-2.5 py-1 rounded-lg bg-amber-900 hover:bg-amber-800 text-white font-semibold cursor-pointer shrink-0"
+            >
+              Reset to Real Forecast
+            </button>
+          )}
+        </div>
+      )}
+
       <ContextBar data={data} />
       <CrossingWeatherStrip sections={data.sections} />
       <StaleBanner source={data.source} />
@@ -137,7 +165,13 @@ export function DashboardPage({
       </div>
 
       {/* Interactive What-If Scenario Simulator & Station-Snapped Check-in */}
-      <ScenarioCheckinBar data={data} onSimulate={onSimulate} onCheckin={onCheckin} />
+      <ScenarioCheckinBar
+        data={data}
+        onSimulate={onSimulate}
+        onCheckin={onCheckin}
+        isWhatIfActive={isWhatIfActive}
+        onResetWhatIf={onResetWhatIf}
+      />
 
       {/* Collapsible Station Crossing Timetable & Delay Drivers */}
       <DetailsDrawer data={data} />

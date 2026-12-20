@@ -835,15 +835,16 @@ def simulate_journey(
     ) as exc:
         raise _http_error(422, "INVALID_SIMULATION_REQUEST", str(exc)) from exc
 
-    repo.save_prediction_run(
-        record["journey_id"],
-        datetime.now(timezone.utc),
-        response,
-        ttl_seconds=_SIMULATED_TTL_SECONDS,
-        is_simulated=True,
-    )
-    # Keep META alive as long as its newest prediction run.
-    repo.refresh_journey_ttl(record["journey_id"], _SIMULATED_TTL_SECONDS)
+    if body.persist:
+        repo.save_prediction_run(
+            record["journey_id"],
+            datetime.now(timezone.utc),
+            response,
+            ttl_seconds=_SIMULATED_TTL_SECONDS,
+            is_simulated=True,
+        )
+        # Keep META alive as long as its newest prediction run.
+        repo.refresh_journey_ttl(record["journey_id"], _SIMULATED_TTL_SECONDS)
     return response
 
 

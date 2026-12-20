@@ -12,6 +12,8 @@ interface ScenarioCheckinBarProps {
   data: JourneyPlanResponse;
   onSimulate: (payload: SimulateRequest) => Promise<void>;
   onCheckin: (payload: TrainCheckinRequest) => Promise<TrainCheckinResponse>;
+  isWhatIfActive?: boolean;
+  onResetWhatIf?: () => void;
 }
 
 const SCENARIO_PRESETS: Array<{
@@ -26,7 +28,13 @@ const SCENARIO_PRESETS: Array<{
   { id: 'severe_fog', label: 'Severe Fog (+60m)', delay: 60, factor: 1.45 },
 ];
 
-export function ScenarioCheckinBar({ data, onSimulate, onCheckin }: ScenarioCheckinBarProps) {
+export function ScenarioCheckinBar({
+  data,
+  onSimulate,
+  onCheckin,
+  isWhatIfActive = false,
+  onResetWhatIf,
+}: ScenarioCheckinBarProps) {
   const [activePreset, setActivePreset] = useState<ScenarioPresetId | null>(null);
   const [isSimulating, setIsSimulating] = useState(false);
 
@@ -108,22 +116,37 @@ export function ScenarioCheckinBar({ data, onSimulate, onCheckin }: ScenarioChec
           <div className="flex items-center gap-2">
             <SlidersHorizontal className="h-4 w-4 text-slate-700" />
             <h2 className="text-xs font-bold uppercase tracking-wider text-slate-600">
-              What-If Fog &amp; Delay Simulator
+              What-If Fog &amp; Delay Simulator (Preview Only)
             </h2>
           </div>
-          {isSimulating && (
-            <span className="inline-flex items-center gap-1 text-[11px] text-slate-500">
-              <Loader2 className="h-3 w-3 animate-spin" />
-              Recomputing P10–P90...
-            </span>
-          )}
+          <div className="flex items-center gap-2">
+            {isSimulating && (
+              <span className="inline-flex items-center gap-1 text-[11px] text-slate-500">
+                <Loader2 className="h-3 w-3 animate-spin" />
+                Recomputing P10–P90...
+              </span>
+            )}
+            {isWhatIfActive && onResetWhatIf && !isSimulating && (
+              <button
+                type="button"
+                onClick={() => {
+                  setActivePreset(null);
+                  onResetWhatIf();
+                }}
+                className="text-[11px] font-semibold px-2 py-0.5 rounded-lg border border-amber-300 bg-amber-50 hover:bg-amber-100 text-amber-900 cursor-pointer"
+              >
+                Reset to Real Forecast
+              </button>
+            )}
+          </div>
         </div>
         <p className="text-[11px] text-slate-500">
-          Test how worsening fog propagates downstream into arrival windows and connection risk.
+          Sandbox mode: explore how worsening fog affects ETA without altering your saved
+          prediction.
         </p>
         <div className="flex flex-wrap gap-1.5">
           {SCENARIO_PRESETS.map((preset) => {
-            const isActive = activePreset === preset.id;
+            const isActive = isWhatIfActive && activePreset === preset.id;
             return (
               <button
                 key={preset.id}

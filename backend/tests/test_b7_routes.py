@@ -109,6 +109,23 @@ def test_simulate_updates_journey_and_persists_new_prediction_run(
     assert reloaded.status_code == 200
     assert reloaded.json() == sim_resp.json()
 
+    # Ephemeral What-If preview (persist=false) must NOT overwrite persisted prediction
+    ephemeral_resp = client.post(
+        f"/v1/journeys/{planned.journey_id}/simulate",
+        json={
+            "preset_id": "clear",
+            "delay_minutes": 0,
+            "disruption_factor": 1.0,
+            "persist": False,
+        },
+    )
+    assert ephemeral_resp.status_code == 200
+    ephemeral = JourneyPlanResponse.model_validate(ephemeral_resp.json())
+    assert ephemeral.arrival.p50 < simulated.arrival.p50
+    after_ephemeral = client.get(f"/v1/journeys/{planned.journey_id}")
+    assert after_ephemeral.status_code == 200
+    assert after_ephemeral.json() == sim_resp.json()
+
 
 def test_plan_live_mode_preserves_fixture_update_provenance(
     repo_override: tuple[TestClient, FakeDynamoTable],

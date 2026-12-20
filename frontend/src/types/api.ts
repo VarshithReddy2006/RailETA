@@ -39,6 +39,7 @@ export interface SimulateRequest {
   delay_minutes: number;
   disruption_factor?: number;
   simulate_stale?: boolean;
+  persist?: boolean;
 }
 
 export interface SourceProvenance {
