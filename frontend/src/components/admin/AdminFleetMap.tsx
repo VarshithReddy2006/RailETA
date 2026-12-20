@@ -1,11 +1,23 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import L from 'leaflet';
 import { Layers, Pause, Play } from 'lucide-react';
-import type { AdminWeatherConfig, FleetTrainStatus, PaceStatus } from '../../types/api';
+import type {
+  AdminWeatherConfig,
+  CongestionHotspotItem,
+  FleetTrainStatus,
+  NationalFleetTrainItem,
+  PaceStatus,
+  WeatherZoneItem,
+} from '../../types/api';
 import { formatLocalTime } from '../../utils/timeFormat';
 
 interface AdminFleetMapProps {
   trains: FleetTrainStatus[];
+  nationalTrains?: NationalFleetTrainItem[];
+  hotspots?: CongestionHotspotItem[];
+  weatherZones?: WeatherZoneItem[];
+  weatherMode?: 'LIVE_GRID' | 'ADMIN_OVERRIDE';
+  activeTotalCount?: number;
   weather: AdminWeatherConfig;
   selectedTrainId: string | null;
   onSelectTrain: (trainId: string | null) => void;
@@ -71,6 +83,11 @@ function interpolateTrainPos(
 
 export function AdminFleetMap({
   trains,
+  nationalTrains = [],
+  hotspots = [],
+  weatherZones = [],
+  weatherMode = 'LIVE_GRID',
+  activeTotalCount,
   weather,
   selectedTrainId,
   onSelectTrain,
@@ -144,7 +161,12 @@ export function AdminFleetMap({
       maxZoom: 18,
     }).addTo(map);
 
-    const visibleTrains = selectedTrain ? [selectedTrain] : trains;
+    const useUnifiedNationalMap = !selectedTrain && nationalTrains.length > 0;
+    const visibleTrains = selectedTrain
+      ? [selectedTrain]
+      : useUnifiedNationalMap
+        ? []
+        : trains;
     const allCoords: L.LatLngExpression[] = [];
     const labeledStations = new Set<string>();
     const fogPoints: Array<[number, number]> = [];
@@ -227,9 +249,82 @@ export function AdminFleetMap({
       });
     }
 
-    // Draw a subtle translucent "Winter Fog Zone" region around disrupted stops
+    // Draw Open-Meteo regional fog zones when national weather grid is present
+    if (!selectedTrain && weatherZones.length > 0) {
+      for (const z of weatherZones) {
+        if (z.preset_id !== 'winter_fog' && z.preset_id !== 'severe_fog') continue;
+        const isSevere = z.preset_id === 'severe_fog';
+        L.circle([z.lat, z.lng], {
+          radius: isSevere ? 165_000 : 125_000,
+          color: isSevere ? '#dc2626' : '#d97706',
+          weight: 1.2,
+          dashArray: '5 4',
+          fillColor: isSevere ? '#f97316' : '#fbbf24',
+          fillOpacity: 0.14,
+        })
+          .bindTooltip(`Open-Meteo ${z.zone_name}: ${z.summary}`, { direction: 'top' })
+          .addTo(map);
+      }
+    }
+
+    // Plot unified national scheduled active + custom trains when in National view
+    if (useUnifiedNationalMap) {
+      for (const nt of nationalTrains) {
+        allCoords.push([nt.current_lat, nt.current_lng]);
+
+        const pace = PACE_COLORS[nt.pace_status];
+        const markerColor = nt.has_live_checkin
+          ? '#2563eb'
+          : nt.congestion_severity === 'SEVERE'
+            ? '#dc2626'
+            : pace.hex;
+
+        if (nt.is_newly_departed) {
+          L.circleMarker([nt.current_lat, nt.current_lng], {
+            radius: 10,
+            color: '#10b981',
+            weight: 2,
+            fillColor: '#10b981',
+            fillOpacity: 0.25,
+          }).addTo(map);
+        }
+
+        const dot = L.circleMarker([nt.current_lat, nt.current_lng], {
+          radius: nt.has_live_checkin || nt.is_custom ? 6.5 : nt.congestion_severity !== 'NONE' ? 5.5 : 4.5,
+          fillColor: markerColor,
+          color: nt.is_newly_departed ? '#059669' : '#ffffff',
+          weight: nt.is_newly_departed ? 2.5 : 1.5,
+          fillOpacity: 0.94,
+        }).addTo(map);
+
+        const spawnTag = nt.is_newly_departed
+          ? `<div style="color:#059669;font-weight:700;margin-top:2px;">NEW DEPARTURE · ${nt.origin_station} @ ${nt.scheduled_departure_hhmm}</div>`
+          : '';
+        const checkinTag = nt.has_live_checkin
+          ? `<div style="color:#2563eb;font-weight:700;margin-top:2px;">Mobile Check-in · ${nt.checkin_station_code}</div>`
+          : '';
+        const congTag =
+          nt.congestion_severity !== 'NONE'
+            ? `<div style="color:#dc2626;font-weight:700;">Congestion: ${nt.congestion_severity} (${nt.headway_gap_minutes}m gap)</div>`
+            : '';
+
+        dot.bindTooltip(
+          `<div style="font-family:Inter,sans-serif;font-size:11px;">
+             <strong>${nt.train_id} · ${nt.train_name}</strong><br/>
+             ${nt.route_label} · ${nt.speed_kmh} km/h (${nt.days_label})<br/>
+             <span>${nt.geo_weather_summary}</span>
+             ${spawnTag}${congTag}${checkinTag}
+           </div>`,
+          { direction: 'top', offset: [0, -6] }
+        );
+        dot.on('click', () => onSelectTrain(nt.train_id));
+      }
+    }
+
+    // Draw translucent fog zone only when inspecting a single train or when Manual Override is active
     if (
       fogPoints.length >= 2 &&
+      (selectedTrain || weatherMode === 'ADMIN_OVERRIDE') &&
       (weather.preset_id === 'winter_fog' || weather.preset_id === 'severe_fog')
     ) {
       const fogBounds = L.latLngBounds(fogPoints).pad(0.28);
@@ -238,7 +333,7 @@ export function AdminFleetMap({
         weight: 1.5,
         dashArray: '6 4',
         fillColor: '#fbbf24',
-        fillOpacity: 0.16,
+        fillOpacity: 0.14,
       })
         .bindTooltip('Winter Fog Zone', {
           permanent: true,
@@ -246,6 +341,32 @@ export function AdminFleetMap({
           className: 'raileta-fog-label',
         })
         .addTo(map);
+    }
+
+    // Plot Red Congestion & Headway Conflict Hotspots
+    if (!selectedTrain && hotspots.length > 0) {
+      hotspots.slice(0, 6).forEach((hs, idx) => {
+        const isSevere = hs.severity === 'SEVERE';
+        const ring = L.circleMarker([hs.midpoint_lat, hs.midpoint_lng], {
+          radius: isSevere ? 13 : 10,
+          color: isSevere ? '#dc2626' : '#d97706',
+          weight: 2.5,
+          fillColor: isSevere ? '#ef4444' : '#f59e0b',
+          fillOpacity: 0.28,
+        }).addTo(map);
+
+        ring.bindTooltip(
+          `<div style="font-family:Inter,sans-serif;font-size:11px;">
+             <strong style="color:${isSevere ? '#b91c1c' : '#b45309'};">Congestion Hotspot: ${hs.section_key}</strong><br/>
+             ${hs.overlapping_trains} trains within ${hs.min_headway_minutes}m headway (+${hs.cascade_delay_minutes}m cascade)
+           </div>`,
+          {
+            permanent: idx === 0,
+            direction: 'bottom',
+            offset: [0, 10],
+          }
+        );
+      });
     }
 
     // Add interactive moving train markers
@@ -305,7 +426,7 @@ export function AdminFleetMap({
       mapRef.current = null;
       markersRef.current.clear();
     };
-  }, [trains, selectedTrain, weather.preset_id, showFleetLabels, onSelectTrain]);
+  }, [trains, nationalTrains, hotspots, weatherZones, weatherMode, selectedTrain, weather.preset_id, showFleetLabels, onSelectTrain]);
 
   // Smoothly update marker positions on each animation tick without rebuilding the map
   useEffect(() => {
@@ -326,8 +447,13 @@ export function AdminFleetMap({
           <h2 className="text-sm font-bold text-slate-900">
             {selectedTrain
               ? `Live Route Monitoring — ${selectedTrain.train_id} (${selectedTrain.route_label})`
-              : 'Live Fleet Corridor Map'}
+              : 'All-India Live Fog & Fleet Map'}
           </h2>
+          {!selectedTrain && nationalTrains.length > 0 && (
+            <span className="px-2 py-0.5 rounded-full bg-slate-100 border border-slate-200 text-[10px] font-semibold text-slate-600 tabular-nums">
+              Showing {nationalTrains.length} / {activeTotalCount ?? nationalTrains.length} active
+            </span>
+          )}
           {selectedTrain && (
             <span className="text-[11px] text-slate-500">
               ETA {formatLocalTime(selectedTrain.eta_p50)}
@@ -391,7 +517,7 @@ export function AdminFleetMap({
           ))}
         </div>
 
-        {/* Bottom-Right Speed Legend */}
+        {/* Bottom-Right Speed & Fog/Congestion Legend */}
         <div className="absolute bottom-3 right-3 z-[400] hidden sm:flex items-center gap-3 bg-white/95 backdrop-blur-xs border border-slate-200 rounded-xl px-3 py-1.5 shadow-sm text-[11px] font-semibold text-slate-700">
           <span className="inline-flex items-center gap-1.5">
             <span className="h-2.5 w-2.5 rounded-full bg-emerald-600" />
@@ -399,11 +525,11 @@ export function AdminFleetMap({
           </span>
           <span className="inline-flex items-center gap-1.5">
             <span className="h-2.5 w-2.5 rounded-full bg-amber-500" />
-            Slow
+            Mist/Fog Zone
           </span>
           <span className="inline-flex items-center gap-1.5">
             <span className="h-2.5 w-2.5 rounded-full bg-red-600" />
-            Fog Crawl
+            Dense Fog / Hotspot
           </span>
         </div>
       </div>

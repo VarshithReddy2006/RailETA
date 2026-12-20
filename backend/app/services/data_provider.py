@@ -265,6 +265,24 @@ def load_sample_updates() -> list[CanonicalUpdate]:
     return [normalize_update(item) for item in raw_items]
 
 
+@lru_cache(maxsize=1)
+def load_national_stations() -> list[dict[str, Any]]:
+    """Load full India railway station coordinates from indian_stations.json."""
+    path = FIXTURES_DIR / "indian_stations.json"
+    if not path.exists():
+        return []
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+@lru_cache(maxsize=1)
+def load_national_trains() -> list[dict[str, Any]]:
+    """Load full India timetable entries (5,197 trains) from indian_trains.json."""
+    path = FIXTURES_DIR / "indian_trains.json"
+    if not path.exists():
+        return []
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
 def _ist_hhmm_to_utc(journey_date: date, day_offset: int, hhmm: str) -> datetime:
     hour_str, minute_str = hhmm.split(":")
     local_dt = datetime(
@@ -292,6 +310,13 @@ def get_route_for_journey(
     routes_data = load_routes_fixture()
     route = routes_data.get("routes", {}).get(clean_train)
     if route is None:
+        from app.services.schedule_engine import resolve_national_train_route
+
+        national_route = resolve_national_train_route(
+            clean_train, clean_origin, clean_dest, journey_date
+        )
+        if national_route is not None:
+            return national_route
         raise RouteNotFoundError(f"Train {clean_train!r} was not found in canonical route fixtures.")
 
     stops = route["stops"]

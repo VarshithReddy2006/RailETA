@@ -13,6 +13,7 @@ from typing import Any
 
 from app.schemas import JourneyPlanResponse, SourceType, TrainUpdatesResponse
 from app.schemas.voice import VoiceIntentName
+from app.services.catchup import find_catchup_options
 from app.services.data_provider import load_routes_fixture
 from app.services.sarvam_client import SarvamClient, SarvamError
 from app.services.voice_intent import to_ascii_digits
@@ -37,6 +38,8 @@ def build_facts(
     journey: JourneyPlanResponse | None,
     updates: TrainUpdatesResponse | None,
     train_id: str | None,
+    missed_station_code: str | None = None,
+    missed_station_spoken: str | None = None,
 ) -> dict[str, Any]:
     """Collect the facts needed to answer ``intent``. Pure; no network calls."""
     if intent == "unknown":
@@ -104,6 +107,25 @@ def build_facts(
             **base,
         }
 
+    if intent == "catch_up":
+        if missed_station_code:
+            if journey.sections and missed_station_code.upper() == journey.sections[-1].station_code.upper():
+                return {
+                    "kind": "missed_final_stop",
+                    "missed_station": journey.sections[-1].station_name,
+                    **base,
+                }
+            return find_catchup_options(journey, missed_station_code=missed_station_code)
+        if missed_station_spoken:
+            sample_stops = [s.station_name for s in journey.sections[:3]]
+            return {
+                "kind": "unknown_missed_station",
+                "spoken_station": missed_station_spoken,
+                "sample_stops": sample_stops,
+                **base,
+            }
+        return {"kind": "ask_missed_station", **base}
+
     # alternatives
     if not journey.alternatives:
         return {"kind": "no_alternatives", **base}
@@ -124,6 +146,15 @@ def required_numbers(facts: dict[str, Any]) -> list[str]:
         for k in _NUMBER_KEYS
         if isinstance(facts.get(k), int) and not isinstance(facts.get(k), bool) and facts[k] != 0
     ]
+    if facts.get("kind") == "catch_up" and facts.get("options"):
+        first = facts["options"][0]
+        if isinstance(first.get("est_road_minutes"), int):
+            numbers.append(str(first["est_road_minutes"]))
+    alt_trains = facts.get("alternative_trains") or []
+    if facts.get("kind") in ("catch_up", "no_catchup") and alt_trains:
+        alt_id = str(alt_trains[0].get("train_id") or "")
+        if alt_id.isdigit():
+            numbers.append(alt_id)
     if facts.get("kind") in ("train_status", "no_live_updates") and facts.get("train") and str(facts["train"]).isdigit():
         numbers.append(str(facts["train"]))
     return numbers
@@ -204,6 +235,109 @@ def template_answer(facts: dict[str, Any], language_code: str | None) -> str:
     if kind == "alternatives":
         listing = ", ".join(f"{o['train']} {o['departs_ist']}" for o in facts["options"])
         return (f"विकल्प: {listing}।" if hi else f"Alternatives: {listing}.") + sim
+    if kind == "ask_missed_station":
+        return (
+            f"आपकी ट्रेन {facts['train']} किस स्टेशन पर छूटी? नाम बताइए, फिर मैं अगला कैच-अप स्टॉप बता सकता हूँ।"
+            if hi
+            else f"Which station did you miss train {facts['train']} at? Once you tell me, I can suggest the next station to catch up."
+        )
+    if kind == "unknown_missed_station":
+        examples = ", ".join(facts.get("sample_stops") or [])
+        if hi:
+            tail = f" जैसे: {examples}।" if examples else ""
+            return f"मुझे ट्रेन {facts['train']} के रूट पर '{facts['spoken_station']}' नहीं मिला। किस स्टेशन पर छूटी?{tail}"
+        tail = f" For example: {examples}." if examples else ""
+        return (
+            f"I couldn't match '{facts['spoken_station']}' on train {facts['train']}'s route. "
+            f"Which station did you miss it at?{tail}"
+        )
+    if kind == "missed_final_stop":
+        return (
+            f"{facts['missed_station']} ट्रेन {facts['train']} का अंतिम स्टॉप है, इसके आगे कोई स्टॉप नहीं है। कृपया वैकल्पिक ट्रेन देखें।"
+            if hi
+            else f"{facts['missed_station']} is the final stop for train {facts['train']}, so there are no later stops to catch up at. Try checking alternative trains."
+        )
+    if kind == "catch_up":
+        top = facts["options"][0]
+        alts = facts.get("alternative_trains") or []
+        note = (
+            " (अनुमानित सड़क समय, लाइव ट्रैफिक नहीं। NTES पर जाँचें और TTE नो-शो नियम ध्यान रखें।)"
+            if hi
+            else " (rough estimate, no live traffic; confirm on NTES and note TTE no-show rules)."
+        )
+        alt_text = ""
+        if alts:
+            alt = alts[0]
+            when_hi = "आज" if alt.get("same_day") else "कल"
+            when_en = "today" if alt.get("same_day") else "tomorrow"
+            alt_text = (
+                f" या दूसरी ट्रेन लें: {alt['train_name']} ({alt['train_id']}) {when_hi} {alt['departs_ist']} बजे।"
+                if hi
+                else f" Or switch to a later train: {alt['train_name']} ({alt['train_id']}) departing {when_en} at {alt['departs_ist']}."
+            )
+        if hi:
+            return (
+                f"अनुमान के अनुसार आप ट्रेन {facts['train']} को {top['station_name']} ({top['station_code']}) पर पकड़ सकते हैं — "
+                f"लगभग {top['est_road_minutes']} मिनट सड़क समय ({top['est_road_km']} किमी), सबसे जल्दी आगमन {top['train_eta_p10_ist']}।"
+                + alt_text
+                + note
+                + sim
+            )
+        return (
+            f"Next catchable stop estimate for train {facts['train']}: {top['station_name']} ({top['station_code']}), "
+            f"about {top['est_road_minutes']} min road estimate ({top['est_road_km']} km), earliest train arrival {top['train_eta_p10_ist']}."
+            + alt_text
+            + note
+            + sim
+        )
+    if kind == "no_catchup":
+        alts = facts.get("alternative_trains") or []
+        closest = facts.get("next_closest_stop")
+        closest_hi = (
+            f" सबसे नज़दीकी स्टॉप {closest['station_name']} ({closest['station_code']}) भी लगभग {abs(int(closest['margin_minutes']))} मिनट कम पड़ रहा है।"
+            if closest
+            else ""
+        )
+        closest_en = (
+            f" Even the closest stop, {closest['station_name']} ({closest['station_code']}), looks short by about {abs(int(closest['margin_minutes']))} min."
+            if closest
+            else ""
+        )
+        if alts:
+            alt = alts[0]
+            when_hi = "आज" if alt.get("same_day") else "कल"
+            when_en = "today" if alt.get("same_day") else "tomorrow"
+            alt_hi = f" दूसरी ट्रेन लें: {alt['train_name']} ({alt['train_id']}) {when_hi} {alt['departs_ist']} बजे।"
+            alt_en = f" Switch to a later train: {alt['train_name']} ({alt['train_id']}) departing {when_en} at {alt['departs_ist']}."
+        else:
+            alt_hi = " आज या कल कोई सीधी वैकल्पिक ट्रेन नहीं मिली; कृपया NTES पर देखें।"
+            alt_en = " No direct later alternative train was found for today or tomorrow; please check NTES."
+        note = (
+            " (अनुमानित सड़क समय, लाइव ट्रैफिक नहीं। NTES पर जाँचें।)"
+            if hi
+            else " (rough estimate, no live traffic; confirm on NTES)."
+        )
+        if hi:
+            return (
+                "कोई भी अगला स्टॉप सड़क से समय पर पकड़ना मुश्किल है, आपको दूसरी ट्रेन लेनी चाहिए।"
+                + closest_hi
+                + alt_hi
+                + note
+                + sim
+            )
+        return (
+            "None of the upcoming stations look catchable by rough road estimate — you should switch to another train."
+            + closest_en
+            + alt_en
+            + note
+            + sim
+        )
+    if kind == "no_catchup_data":
+        return (
+            "इस ट्रेन के लिए अगले स्टॉप के निर्देशांक उपलब्ध नहीं हैं, इसलिए मैं कैच-अप स्टॉप का अनुमान नहीं लगा सकता।"
+            if hi
+            else "I don't have station coordinates for upcoming stops on this trip to estimate a catch-up station."
+        ) + sim
     if kind == "no_alternatives":
         return "अभी कोई वैकल्पिक ट्रेन नहीं मिली।" if hi else "No alternative trains are available right now."
     if kind == "need_journey":
@@ -213,18 +347,42 @@ def template_answer(facts: dict[str, Any], language_code: str | None) -> str:
             else "Please plan your journey first, then I can answer about connections and alternatives."
         )
     return (
-        "माफ़ कीजिए, मैं समझ नहीं पाया। ट्रेन नंबर के साथ पूछिए, जैसे 12627 कहाँ है?"
+        "माफ़ कीजिए, मैं अभी केवल ट्रेन की स्थिति, देरी, कनेक्शन जोखिम, वैकल्पिक ट्रेन और कैच-अप स्टॉप अनुमान बता सकता हूँ। जैसे पूछिए: ट्रेन 12302 कहाँ है, या ट्रेन छूट गई तो किस स्टेशन पर पकड़ूं?"
         if hi
-        else "Sorry, I didn't understand. Try asking where a train is, for example: where is train 12627?"
+        else "Sorry, I can only help with train status, delays, connection risk, alternative trains, and catch-up stop estimates. Try asking: where is train 12302, or where can I catch up with my train?"
     )
 
 
 _PHRASE_SYSTEM = (
     "You are a railway assistant speaking aloud. Using ONLY the JSON facts, answer the passenger in "
-    "{language}, in at most 30 words, in plain spoken sentences. Write every number as ASCII digits. "
-    "Never add facts that are not in the JSON. If simulated is true, say briefly that the data is simulated. "
+    "{language}, in at most 50 words, in plain spoken sentences. Write every number as ASCII digits. "
+    "Never add facts, stations, or advice that are not in the JSON. Never say 'percentile', 'p50', 'p90', "
+    "or 'minus' — for negative buffer values, say 'short by X minutes' (for example, expected buffer short "
+    "by 22 minutes, worst case 34 minutes short). If simulated is true, say briefly that the data is simulated. "
     "Output the answer text only."
 )
+
+
+def _phrase_system_for_kind(kind: str, language: str) -> str:
+    base = _PHRASE_SYSTEM.format(language=language)
+    if kind == "catch_up":
+        return (
+            base
+            + " State ONLY options[0] as the next catchable station (with rough road minutes) and, if "
+            "alternative_trains is non-empty, mention alternative_trains[0] as an optional backup train "
+            "(saying today if same_day is true, else tomorrow). Do NOT say any station is unreachable or "
+            "tell the passenger to switch trains. Mention it is a rough estimate with no live traffic and "
+            "remind them to check NTES and TTE no-show rules."
+        )
+    if kind == "no_catchup":
+        return (
+            base
+            + " Clearly say none of the upcoming stations look catchable and recommend switching to another "
+            "train. If alternative_trains is non-empty, name alternative_trains[0] (saying today if same_day "
+            "is true, else tomorrow). Mention it is a rough estimate with no live traffic and remind them to "
+            "check NTES."
+        )
+    return base
 
 
 def _numbers_present(answer: str, numbers: list[str]) -> bool:
@@ -243,12 +401,12 @@ def phrase_answer_for_voice(
     """
     fallback = template_answer(facts, language_code)
     fallback_tts_lang = "hi-IN" if language_code == "hi-IN" else "en-IN"
-    if facts["kind"] in ("unknown", "need_journey"):
+    if facts["kind"] in ("unknown", "need_journey", "ask_missed_station", "unknown_missed_station", "missed_final_stop"):
         return fallback, fallback_tts_lang
     language = LANGUAGE_NAMES.get(language_code or "", "English")
     try:
         text = client.chat(
-            _PHRASE_SYSTEM.format(language=language),
+            _phrase_system_for_kind(facts["kind"], language),
             json.dumps(facts, ensure_ascii=False),
             max_tokens=160,
         )

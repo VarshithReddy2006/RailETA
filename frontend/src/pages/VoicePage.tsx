@@ -28,6 +28,7 @@ const EXAMPLES = [
   'Where is train 12302?',
   'ट्रेन 12302 कितनी लेट है?',
   'Will I miss my connection?',
+  'Where can I catch up with my train?',
   'నా కనెక్షన్ అందుతుందా?',
   'வேறு ரயில் இருக்கிறதா?',
 ];
@@ -37,6 +38,7 @@ const INTENT_LABELS: Record<VoiceIntent, string> = {
   train_delay: 'Train delay',
   connection_risk: 'Connection risk',
   alternatives: 'Alternatives',
+  catch_up: 'Catch up',
   unknown: 'Not understood',
 };
 
@@ -71,6 +73,7 @@ export function VoicePage({ journeyId, onBackToTrip }: VoicePageProps) {
   const [language, setLanguage] = useState('unknown');
   const [phase, setPhase] = useState<Phase>('idle');
   const [turns, setTurns] = useState<Turn[]>([]);
+  const [awaiting, setAwaiting] = useState<'missed_station' | null>(null);
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const mountedRef = useRef(true);
   const nextId = useRef(1);
@@ -78,6 +81,8 @@ export function VoicePage({ journeyId, onBackToTrip }: VoicePageProps) {
   languageRef.current = language;
   const journeyRef = useRef(journeyId);
   journeyRef.current = journeyId;
+  const awaitingRef = useRef<'missed_station' | null>(awaiting);
+  awaitingRef.current = awaiting;
 
   const handleRecorded = useCallback(async (blob: Blob) => {
     const id = nextId.current++;
@@ -86,13 +91,16 @@ export function VoicePage({ journeyId, onBackToTrip }: VoicePageProps) {
       const response = await apiClient.voiceQuery(blob, {
         language: languageRef.current,
         journeyId: journeyRef.current,
+        pendingIntent: awaitingRef.current === 'missed_station' ? 'catch_up' : null,
       });
       if (!mountedRef.current) return;
+      setAwaiting(response.awaiting ?? null);
       setTurns((t) => [...t, { id, response }]);
       setPhase('speaking');
       await playAudio(response, audioRef);
     } catch (err) {
       if (!mountedRef.current) return;
+      setAwaiting(null);
       const message =
         err instanceof Error ? err.message : 'Something went wrong. Please try again.';
       setTurns((t) => [...t, { id, error: message }]);
@@ -112,6 +120,10 @@ export function VoicePage({ journeyId, onBackToTrip }: VoicePageProps) {
       setPhase((prev) => (prev === 'listening' ? 'idle' : prev));
     }
   }, [isRecording]);
+
+  useEffect(() => {
+    setAwaiting(null);
+  }, [journeyId]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -185,6 +197,11 @@ export function VoicePage({ journeyId, onBackToTrip }: VoicePageProps) {
             ? `Using your trip ${journeyId}`
             : 'No trip loaded: connection and alternatives need a planned trip'}
         </span>
+        {awaiting === 'missed_station' && (
+          <span className="px-2.5 py-1 rounded-full border border-amber-200 bg-amber-50 text-amber-800 font-medium">
+            Waiting for: station you missed
+          </span>
+        )}
       </div>
 
       <div className="flex flex-col items-center gap-3 py-6 rounded-2xl border border-slate-200 bg-white">

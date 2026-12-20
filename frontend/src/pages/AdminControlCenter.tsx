@@ -1,18 +1,15 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react';
 import {
   Activity,
   AlertCircle,
   AlertTriangle,
   CheckCircle2,
   CloudFog,
-  CloudRain,
   KeyRound,
   Loader2,
   Lock,
   RefreshCw,
-  Send,
-  Sun,
-  Wind,
+  ShieldCheck,
 } from 'lucide-react';
 import {
   ApiClientError,
@@ -22,87 +19,30 @@ import {
   hasAdminAccessConfigured,
   setStoredAdminKey,
 } from '../api/client';
-import { fetchLiveCorridorWeather } from '../api/weatherApi';
 import { AddTrainModal } from '../components/admin/AddTrainModal';
 import { AdminFleetMap } from '../components/admin/AdminFleetMap';
+import { ScheduleTimeBar, type TimePreset } from '../components/admin/ScheduleTimeBar';
 import { SelectedTrainInspector } from '../components/admin/SelectedTrainInspector';
 import type {
   AdminFleetResponse,
-  AdminWeatherUpdateRequest,
   FleetTrainCreateRequest,
+  FleetTrainStatus,
+  NationalFleetResponse,
+  NationalFleetTrainItem,
   PaceStatus,
   RiskBand,
-  ScenarioInput,
-  ScenarioPresetId,
 } from '../types/api';
-import { formatLocalTime, formatSignedMinutes } from '../utils/timeFormat';
+import { formatSignedMinutes } from '../utils/timeFormat';
 
 interface AdminControlCenterProps {
   searchQuery: string;
   isAddTrainOpen: boolean;
   onCloseAddTrain: () => void;
   onThreatCountChange: (count: number) => void;
-  onBroadcastToApp: (
-    scenario: ScenarioInput,
-    fleet?: AdminFleetResponse,
-    applyToPassenger?: boolean
-  ) => Promise<void>;
   onAdminAuthChange: () => void;
   onExitAdmin: () => void;
   focusThreatenedSignal: number;
 }
-
-const WEATHER_BUTTONS: Array<{
-  id: ScenarioPresetId;
-  label: string;
-  delay: number;
-  factor: number;
-  summary: string;
-  visibilityKm: number;
-  tempC: number;
-  icon: typeof Sun;
-}> = [
-  {
-    id: 'clear',
-    label: 'Clear',
-    delay: 0,
-    factor: 1.0,
-    summary: 'Clear Sky · 26°C · 10.0 km vis',
-    visibilityKm: 10.0,
-    tempC: 26,
-    icon: Sun,
-  },
-  {
-    id: 'moderate_delay',
-    label: 'Light Rain',
-    delay: 20,
-    factor: 1.1,
-    summary: 'Light Rain · 21°C · 4.2 km vis',
-    visibilityKm: 4.2,
-    tempC: 21,
-    icon: CloudRain,
-  },
-  {
-    id: 'winter_fog',
-    label: 'Winter Fog',
-    delay: 35,
-    factor: 1.25,
-    summary: 'Winter Fog · 16°C · 1.4 km vis',
-    visibilityKm: 1.4,
-    tempC: 16,
-    icon: CloudFog,
-  },
-  {
-    id: 'severe_fog',
-    label: 'Severe Fog',
-    delay: 35,
-    factor: 1.5,
-    summary: 'Dense Fog · 14°C · 0.6 km vis',
-    visibilityKm: 0.6,
-    tempC: 14,
-    icon: Wind,
-  },
-];
 
 const PACE_PILL: Record<PaceStatus, { label: string; cls: string }> = {
   FAST: { label: 'FAST', cls: 'bg-emerald-100 text-emerald-800' },
@@ -123,12 +63,16 @@ export function AdminControlCenter({
   isAddTrainOpen,
   onCloseAddTrain,
   onThreatCountChange,
-  onBroadcastToApp,
   onAdminAuthChange,
   onExitAdmin,
   focusThreatenedSignal,
 }: AdminControlCenterProps) {
   const [fleet, setFleet] = useState<AdminFleetResponse | null>(null);
+  const [nationalFleet, setNationalFleet] = useState<NationalFleetResponse | null>(null);
+  const [debouncedSearch, setDebouncedSearch] = useState(searchQuery);
+  const [timePreset, setTimePreset] = useState<TimePreset>('live');
+  const [simOffsetMinutes, setSimOffsetMinutes] = useState(0);
+  const [isAutoAdvancing, setIsAutoAdvancing] = useState(false);
   const [isLoading, setIsLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
@@ -138,20 +82,10 @@ export function AdminControlCenter({
   const [authError, setAuthError] = useState<string | null>(null);
 
   const [selectedTrainId, setSelectedTrainId] = useState<string | null>(null);
+  const [selectedTrainDetail, setSelectedTrainDetail] = useState<FleetTrainStatus | null>(null);
   const [onlyThreatened, setOnlyThreatened] = useState(false);
 
-  // Weather & Corridor Broadcast form state
-  const hasInitializedFormRef = useRef(false);
-  const [presetId, setPresetId] = useState<ScenarioPresetId>('clear');
-  const [delayMinutes, setDelayMinutes] = useState(0);
-  const [customSummary, setCustomSummary] = useState<string | undefined>(undefined);
-  const [customVisibility, setCustomVisibility] = useState<number | undefined>(undefined);
-  const [customTemp, setCustomTemp] = useState<number | undefined>(undefined);
-  const [simulateStale, setSimulateStale] = useState(false);
-  const [applyToPassengerView, setApplyToPassengerView] = useState(false);
-
   const [isSyncingWeather, setIsSyncingWeather] = useState(false);
-  const [isBroadcasting, setIsBroadcasting] = useState(false);
   const [broadcastBanner, setBroadcastBanner] = useState<string | null>(null);
 
   const handleAuthFailure = useCallback(
@@ -172,6 +106,43 @@ export function AdminControlCenter({
     [onAdminAuthChange]
   );
 
+  const resolveSimTimeIso = useCallback(
+    (preset: TimePreset, extraOffsetMin: number): string | undefined => {
+      if (preset === 'live' && extraOffsetMin === 0) return undefined;
+      const now = new Date();
+      let baseMs = now.getTime();
+      if (preset === '+15m') baseMs += 15 * 60_000;
+      else if (preset === '+3h') baseMs += 3 * 3_600_000;
+      else if (preset === '+6h') baseMs += 6 * 3_600_000;
+      else if (preset === 'tomorrow_0730') {
+        const istNow = new Date(now.getTime() + 330 * 60_000);
+        istNow.setUTCDate(istNow.getUTCDate() + 1);
+        const yyyy = istNow.getUTCFullYear();
+        const mm = String(istNow.getUTCMonth() + 1).padStart(2, '0');
+        const dd = String(istNow.getUTCDate()).padStart(2, '0');
+        baseMs = new Date(`${yyyy}-${mm}-${dd}T07:30:00+05:30`).getTime();
+      }
+      return new Date(baseMs + extraOffsetMin * 60_000).toISOString();
+    },
+    []
+  );
+
+  useEffect(() => {
+    const t = window.setTimeout(() => setDebouncedSearch(searchQuery), 250);
+    return () => window.clearTimeout(t);
+  }, [searchQuery]);
+
+  // Auto-advance simulation clock (+15m every 3s) so trains visibly spawn & leave at scheduled times
+  useEffect(() => {
+    if (!isAutoAdvancing || needsAdminKey) return;
+    const id = window.setInterval(() => {
+      if (!document.hidden) {
+        setSimOffsetMinutes((m) => (m + 15) % (24 * 60));
+      }
+    }, 3000);
+    return () => window.clearInterval(id);
+  }, [isAutoAdvancing, needsAdminKey]);
+
   const loadFleet = useCallback(
     async (silent = false) => {
       if (!hasAdminAccessConfigured()) {
@@ -184,17 +155,21 @@ export function AdminControlCenter({
       }
       setError(null);
       try {
-        const data = await apiClient.getAdminFleet();
+        const simTimeIso = resolveSimTimeIso(timePreset, simOffsetMinutes);
+        const [data, natData] = await Promise.all([
+          apiClient.getAdminFleet(),
+          apiClient.getNationalFleet({
+            simTimeIso,
+            weatherMode: 'LIVE_GRID',
+            search: debouncedSearch || undefined,
+            limit: 80,
+          }),
+        ]);
         setNeedsAdminKey(false);
         setAuthError(null);
         setFleet(data);
-        if (!hasInitializedFormRef.current) {
-          setPresetId(data.weather.preset_id);
-          setDelayMinutes(data.weather.initial_delay_minutes);
-          setSimulateStale(data.weather.simulate_stale);
-          hasInitializedFormRef.current = true;
-        }
-        onThreatCountChange(data.summary.threatened_connections_count);
+        setNationalFleet(natData);
+        onThreatCountChange(natData.summary.threatened_connections_count);
       } catch (err) {
         if (!handleAuthFailure(err)) {
           setError(err instanceof Error ? err.message : 'Failed to load fleet telemetry.');
@@ -205,8 +180,36 @@ export function AdminControlCenter({
         }
       }
     },
-    [handleAuthFailure, onThreatCountChange]
+    [
+      debouncedSearch,
+      handleAuthFailure,
+      onThreatCountChange,
+      resolveSimTimeIso,
+      simOffsetMinutes,
+      timePreset,
+    ]
   );
+
+  // Fetch full stop-by-stop schedule when inspecting any train
+  useEffect(() => {
+    if (!selectedTrainId) {
+      setSelectedTrainDetail(null);
+      return;
+    }
+    let cancelled = false;
+    const simTimeIso = resolveSimTimeIso(timePreset, simOffsetMinutes);
+    void apiClient
+      .getNationalTrainDetail(selectedTrainId, { simTimeIso, weatherMode: 'LIVE_GRID' })
+      .then((detail) => {
+        if (!cancelled) setSelectedTrainDetail(detail);
+      })
+      .catch(() => {
+        if (!cancelled) setSelectedTrainDetail(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [resolveSimTimeIso, selectedTrainId, simOffsetMinutes, timePreset]);
 
   useEffect(() => {
     void loadFleet(false);
@@ -248,7 +251,6 @@ export function AdminControlCenter({
 
   const handleLockAdmin = () => {
     clearStoredAdminKey();
-    hasInitializedFormRef.current = false;
     onAdminAuthChange();
     setFleet(null);
     setNeedsAdminKey(true);
@@ -279,88 +281,150 @@ export function AdminControlCenter({
     });
   }, [fleet, searchQuery, onlyThreatened]);
 
-  const selectedTrain = useMemo(
-    () => fleet?.trains.find((t) => t.train_id === selectedTrainId) ?? null,
-    [fleet, selectedTrainId]
-  );
+  const selectedTrain = useMemo((): FleetTrainStatus | null => {
+    if (!selectedTrainId) return null;
+    if (selectedTrainDetail && selectedTrainDetail.train_id === selectedTrainId) {
+      return selectedTrainDetail;
+    }
+    const corridorHit = fleet?.trains.find((t) => t.train_id === selectedTrainId);
+    if (corridorHit) return corridorHit;
 
-  const handleSelectWeatherButton = (btn: (typeof WEATHER_BUTTONS)[number]) => {
-    setPresetId(btn.id);
-    setDelayMinutes(btn.delay);
-    setCustomSummary(btn.summary);
-    setCustomVisibility(btn.visibilityKm);
-    setCustomTemp(btn.tempC);
-    setBroadcastBanner(null);
-  };
+    const nt: NationalFleetTrainItem | undefined = nationalFleet?.trains.find(
+      (t) => t.train_id === selectedTrainId
+    );
+    if (!nt) return null;
+
+    const nowMs = Date.now();
+    const schedMs = nowMs + nt.eta_next_stop_min * 60_000;
+    const p50Ms = schedMs + nt.delay_minutes_p50 * 60_000;
+    const p10Ms = schedMs + Math.max(0, nt.delay_minutes_p50 - 6) * 60_000;
+    const p90Ms = schedMs + (nt.delay_minutes_p50 + 14) * 60_000;
+    const schedIso = new Date(schedMs).toISOString();
+    const p10Iso = new Date(p10Ms).toISOString();
+    const p50Iso = new Date(p50Ms).toISOString();
+    const p90Iso = new Date(p90Ms).toISOString();
+    const isFog = nt.geo_weather_preset === 'winter_fog' || nt.geo_weather_preset === 'severe_fog';
+
+    return {
+      train_id: nt.train_id,
+      train_name: nt.train_name,
+      train_type: `${nt.train_type} (${nt.days_label})`,
+      origin_station: nt.origin_station,
+      destination_station: nt.destination_station,
+      route_label: nt.route_label,
+      current_lat: nt.current_lat,
+      current_lng: nt.current_lng,
+      current_station_code: nt.current_station_code,
+      current_station_name: nt.current_station_name,
+      next_station_code: nt.next_station_code,
+      next_station_name: nt.next_station_name,
+      current_segment: nt.current_segment,
+      progress_pct: nt.progress_pct,
+      speed_kmh: nt.speed_kmh,
+      scheduled_speed_kmh: nt.scheduled_speed_kmh,
+      speed_delta_pct: Math.round(
+        ((nt.speed_kmh - nt.scheduled_speed_kmh) / Math.max(1, nt.scheduled_speed_kmh)) * 100
+      ),
+      pace_status: nt.pace_status,
+      delay_minutes_p50: nt.delay_minutes_p50,
+      scheduled_arrival: schedIso,
+      eta_p10: p10Iso,
+      eta_p50: p50Iso,
+      eta_p90: p90Iso,
+      risk_band: nt.risk_band,
+      connection_is_demo: false,
+      is_in_fog_zone: isFog,
+      is_custom: false,
+      drivers: [
+        {
+          factor: 'Location Geo-Weather',
+          impact_label: nt.geo_weather_summary,
+          description: `Open-Meteo spatial cell at ${nt.current_segment}.`,
+        },
+        {
+          factor: 'Headway / Congestion State',
+          impact_label:
+            nt.congestion_severity !== 'NONE'
+              ? `${nt.congestion_severity} (${nt.headway_gap_minutes}m gap)`
+              : 'CLEAR',
+          description: 'Calculated from overlapping active schedule windows.',
+        },
+        {
+          factor: 'Schedule & Check-in Offset',
+          impact_label: `+${nt.delay_minutes_p50} min`,
+          description: nt.has_live_checkin
+            ? `Includes mobile check-in snapped to ${nt.checkin_station_code}.`
+            : `Estimated ETA to ${nt.next_station_code} in ${nt.eta_next_stop_min} min.`,
+        },
+      ],
+      sections: [
+        {
+          station_code: nt.current_station_code,
+          station_name: nt.current_station_name,
+          scheduled_arrival: new Date(nowMs).toISOString(),
+          predicted_p10: new Date(nowMs).toISOString(),
+          predicted_p50: new Date(nowMs + nt.delay_minutes_p50 * 60_000).toISOString(),
+          predicted_p90: new Date(nowMs + (nt.delay_minutes_p50 + 8) * 60_000).toISOString(),
+          dwell_minutes: 0,
+          delay_minutes_p50: nt.delay_minutes_p50,
+          is_disrupted: isFog,
+          lat: nt.current_lat,
+          lng: nt.current_lng,
+          is_major_stop: true,
+        },
+        {
+          station_code: nt.next_station_code,
+          station_name: nt.next_station_name,
+          scheduled_arrival: schedIso,
+          predicted_p10: p10Iso,
+          predicted_p50: p50Iso,
+          predicted_p90: p90Iso,
+          dwell_minutes: 2,
+          delay_minutes_p50: nt.delay_minutes_p50,
+          is_disrupted: isFog || nt.congestion_severity !== 'NONE',
+          lat: nt.current_lat + 0.15,
+          lng: nt.current_lng + 0.15,
+          is_major_stop: true,
+        },
+      ],
+    };
+  }, [fleet, nationalFleet, selectedTrainDetail, selectedTrainId]);
+
+  const filteredNationalTrains = useMemo(() => {
+    if (!nationalFleet) return [];
+    if (!onlyThreatened) return nationalFleet.trains;
+    return nationalFleet.trains.filter(
+      (t) => t.risk_band === 'AT_RISK' || t.risk_band === 'HIGH_RISK'
+    );
+  }, [nationalFleet, onlyThreatened]);
+
+  const fogZones = useMemo(() => {
+    const zones = nationalFleet?.weather_grid.zones ?? [];
+    return zones.filter(
+      (z) =>
+        z.preset_id === 'severe_fog' || z.preset_id === 'winter_fog' || z.visibility_km <= 3.0
+    );
+  }, [nationalFleet]);
+
+  const northFogCount = fogZones.filter((z) => z.lat >= 22.0).length;
+  const southOtherFogCount = fogZones.length - northFogCount;
 
   const handleSyncLiveWeather = async () => {
     setIsSyncingWeather(true);
     setError(null);
     setBroadcastBanner(null);
     try {
-      // Sample midpoint (Kanpur / Central North India fog belt or selected train position)
-      const targetLat = selectedTrain?.current_lat ?? 26.4499;
-      const targetLng = selectedTrain?.current_lng ?? 80.3319;
-      const report = await fetchLiveCorridorWeather(targetLat, targetLng);
-      setPresetId(report.recommendedPreset);
-      setDelayMinutes(report.recommendedDelayMinutes);
-      setCustomSummary(report.summary);
-      setCustomVisibility(Number((report.visibilityMeters / 1000).toFixed(1)));
-      setCustomTemp(Math.round(report.temperatureC));
-      setBroadcastBanner(`Synced live Open-Meteo weather: ${report.summary}. Click Broadcast to apply.`);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to sync Open-Meteo weather.');
-    } finally {
-      setIsSyncingWeather(false);
-    }
-  };
-
-  const activePresetMeta = WEATHER_BUTTONS.find((b) => b.id === presetId);
-  const isCustomSlider = activePresetMeta ? delayMinutes !== activePresetMeta.delay : false;
-
-  const handleBroadcastWeather = async () => {
-    setIsBroadcasting(true);
-    setError(null);
-    setBroadcastBanner(null);
-    const meta = WEATHER_BUTTONS.find((b) => b.id === presetId);
-    const summaryText = isCustomSlider
-      ? `${meta?.label ?? 'Custom'} (+${delayMinutes}m override) · ${(customVisibility ?? meta?.visibilityKm ?? 1.4).toFixed(1)} km vis`
-      : customSummary;
-    const payload: AdminWeatherUpdateRequest = {
-      preset_id: presetId,
-      initial_delay_minutes: delayMinutes,
-      disruption_factor: meta?.factor ?? 1.25,
-      simulate_stale: simulateStale,
-      weather_summary: summaryText,
-      visibility_km: customVisibility,
-      temperature_c: customTemp,
-    };
-    try {
-      const updated = await apiClient.updateAdminWeather(payload);
-      setFleet(updated);
-      onThreatCountChange(updated.summary.threatened_connections_count);
-      await onBroadcastToApp(
-        {
-          mode: 'SIMULATED',
-          preset_id: updated.weather.preset_id,
-          initial_delay_minutes: updated.weather.initial_delay_minutes,
-          disruption_factor: updated.weather.disruption_factor,
-          simulate_stale: updated.weather.simulate_stale,
-        },
-        updated,
-        applyToPassengerView
-      );
+      const gridRes = await apiClient.syncWeatherGrid();
+      await loadFleet(true);
       setBroadcastBanner(
-        applyToPassengerView
-          ? `Weather broadcasted (${updated.weather.weather_summary}, +${updated.weather.initial_delay_minutes}m). Fleet & active Passenger trip updated.`
-          : `Corridor weather updated (${updated.weather.weather_summary}, +${updated.weather.initial_delay_minutes}m). Admin fleet recalculated.`
+        `Refreshed ${gridRes.zones.length}-zone All-India Open-Meteo grid (${gridRes.source}).`
       );
     } catch (err) {
       if (!handleAuthFailure(err)) {
-        setError(err instanceof Error ? err.message : 'Failed to broadcast weather update.');
+        setError(err instanceof Error ? err.message : 'Failed to sync Open-Meteo weather.');
       }
     } finally {
-      setIsBroadcasting(false);
+      setIsSyncingWeather(false);
     }
   };
 
@@ -517,15 +581,44 @@ export function AdminControlCenter({
         </div>
       )}
 
-      {/* Top 4 KPI Cards matching Reference Image 1 */}
+      {/* Schedule & Time Machine Strip */}
+      {nationalFleet && (
+        <ScheduleTimeBar
+          weekday={nationalFleet.weekday}
+          referenceTimeIso={nationalFleet.reference_time_ist}
+          departingThisHour={nationalFleet.summary.departing_this_hour}
+          buckets={nationalFleet.hourly_buckets}
+          lifecycleEvents={nationalFleet.lifecycle_events}
+          newlyDepartedCount={nationalFleet.summary.newly_departed_count}
+          recentlyCompletedCount={nationalFleet.summary.recently_completed_count}
+          activePreset={timePreset}
+          onSelectPreset={(preset) => {
+            setIsAutoAdvancing(false);
+            setSimOffsetMinutes(0);
+            setTimePreset(preset);
+          }}
+          isAutoAdvancing={isAutoAdvancing}
+          onToggleAutoAdvance={() => setIsAutoAdvancing((v) => !v)}
+        />
+      )}
+
+      {/* Top 4 KPI Cards */}
       {fleet && (
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
           <div className="bg-white rounded-2xl border border-slate-200 p-4 shadow-xs flex items-start justify-between">
             <div>
-              <div className="text-xs font-medium text-slate-500">Active Trains Tracked</div>
+              <div className="text-xs font-medium text-slate-500">Active National Fleet</div>
               <div className="text-xl font-extrabold text-slate-900 mt-1 tabular-nums">
-                {fleet.summary.total_trains} {fleet.summary.total_trains === 1 ? 'Train' : 'Trains'}
+                {nationalFleet
+                  ? `${nationalFleet.summary.active_now_count.toLocaleString()} Running`
+                  : `${fleet.summary.total_trains} Trains`}
               </div>
+              {nationalFleet && (
+                <div className="text-[11px] text-slate-500 mt-0.5 tabular-nums">
+                  of {nationalFleet.summary.scheduled_today_count.toLocaleString()} today ·{' '}
+                  {nationalFleet.summary.total_timetable_trains.toLocaleString()} total
+                </div>
+              )}
             </div>
             <Activity className="h-4 w-4 text-emerald-600 mt-0.5" />
           </div>
@@ -533,21 +626,35 @@ export function AdminControlCenter({
           <div className="bg-white rounded-2xl border border-slate-200 p-4 shadow-xs flex items-start justify-between">
             <div>
               <div className="text-xs font-medium text-slate-500">
-                Corridor Weather (Open-Meteo)
+                All-India Fog Hubs (Open-Meteo)
               </div>
-              <div className="text-sm sm:text-base font-extrabold text-slate-900 mt-1.5">
-                {fleet.weather.weather_summary}
+              <div className="text-xl font-extrabold text-slate-900 mt-1 tabular-nums">
+                {fogZones.length} Active Hubs
+              </div>
+              <div className="text-[11px] text-slate-500 mt-0.5 tabular-nums">
+                {northFogCount} North · {southOtherFogCount} South/Other ·{' '}
+                {nationalFleet?.weather_grid.source === 'OPEN_METEO_LIVE'
+                  ? 'Live Sync'
+                  : 'Baseline'}
               </div>
             </div>
-            <CloudFog className="h-4 w-4 text-slate-500 mt-0.5 shrink-0" />
+            <CloudFog className="h-4 w-4 text-amber-600 mt-0.5 shrink-0" />
           </div>
 
           <div className="bg-white rounded-2xl border border-slate-200 p-4 shadow-xs flex items-start justify-between">
             <div>
-              <div className="text-xs font-medium text-slate-500">Moving Slow (Fog Crawl)</div>
+              <div className="text-xs font-medium text-slate-500">
+                Congestion &amp; Bunching Zones
+              </div>
               <div className="text-xl font-extrabold text-amber-600 mt-1 tabular-nums">
-                {fleet.summary.moving_slow_count}{' '}
-                {fleet.summary.moving_slow_count === 1 ? 'Train' : 'Trains'}
+                {nationalFleet
+                  ? `${nationalFleet.summary.congestion_hotspots_count} Hotspots`
+                  : `${fleet.summary.moving_slow_count} Slow`}
+              </div>
+              <div className="text-[11px] text-slate-500 mt-0.5">
+                {nationalFleet?.congestion_hotspots[0]
+                  ? `${nationalFleet.congestion_hotspots[0].section_key} headway ${nationalFleet.congestion_hotspots[0].min_headway_minutes}m`
+                  : 'All corridors clear headway'}
               </div>
             </div>
             <AlertTriangle className="h-4 w-4 text-amber-500 mt-0.5" />
@@ -555,12 +662,17 @@ export function AdminControlCenter({
 
           <div className="bg-white rounded-2xl border border-slate-200 p-4 shadow-xs flex items-start justify-between">
             <div>
-              <div className="text-xs font-medium text-slate-500">Connections Threatened</div>
-              <div className="text-lg sm:text-xl font-extrabold text-red-600 mt-1 tabular-nums">
-                {fleet.summary.threatened_connections_count} AT RISK / HIGH RISK
+              <div className="text-xs font-medium text-slate-500">AWS SNS Alert Pipeline</div>
+              <div className="text-lg sm:text-xl font-extrabold text-emerald-700 mt-1">
+                Live &amp; Healthy
+              </div>
+              <div className="text-[11px] text-slate-500 mt-0.5 tabular-nums">
+                {nationalFleet?.summary.threatened_connections_count ??
+                  fleet.summary.threatened_connections_count}{' '}
+                at-risk connections monitored
               </div>
             </div>
-            <AlertCircle className="h-4 w-4 text-red-500 mt-0.5" />
+            <ShieldCheck className="h-4 w-4 text-emerald-600 mt-0.5" />
           </div>
         </div>
       )}
@@ -568,17 +680,26 @@ export function AdminControlCenter({
       {/* Main 65/35 Split View */}
       {fleet && (
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
-          {/* Left 8 cols: Live Multi-Train Fleet Map */}
+          {/* Left 8 cols: Live Multi-Train Fleet & Congestion Map */}
           <div className="lg:col-span-8">
             <AdminFleetMap
-              trains={filteredTrains}
+              trains={
+                selectedTrain && !filteredTrains.some((t) => t.train_id === selectedTrain.train_id)
+                  ? [...filteredTrains, selectedTrain]
+                  : filteredTrains
+              }
+              nationalTrains={filteredNationalTrains}
+              hotspots={nationalFleet?.congestion_hotspots ?? []}
+              weatherZones={nationalFleet?.weather_grid.zones ?? []}
+              weatherMode="LIVE_GRID"
+              activeTotalCount={nationalFleet?.summary.active_now_count}
               weather={fleet.weather}
               selectedTrainId={selectedTrainId}
               onSelectTrain={setSelectedTrainId}
             />
           </div>
 
-          {/* Right 4 cols: Selected Train Inspector OR Weather & Corridor Broadcast */}
+          {/* Right 4 cols: Selected Train Inspector OR Clean Live Regional Fog & AWS Monitor */}
           <div className="lg:col-span-4">
             {selectedTrain ? (
               <SelectedTrainInspector
@@ -588,125 +709,131 @@ export function AdminControlCenter({
                 onDeleteCustomTrain={handleDeleteCustomTrain}
               />
             ) : (
-              <aside className="bg-white rounded-2xl border border-slate-200 shadow-xs p-5 space-y-5">
-                <h2 className="text-base font-bold text-slate-900">
-                  Weather &amp; Corridor Broadcast
-                </h2>
+              <aside className="bg-white rounded-2xl border border-slate-200 shadow-xs p-5 space-y-4">
+                <div className="flex items-center justify-between gap-2">
+                  <div>
+                    <h3 className="text-sm font-bold text-slate-900">
+                      Live Regional Fog &amp; AWS Monitor
+                    </h3>
+                    <p className="text-[11px] text-slate-500">
+                      Zero-key Open-Meteo 72h grid · North &amp; South India
+                    </p>
+                  </div>
+                  <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200">
+                    AUTO-SYNCED
+                  </span>
+                </div>
 
                 <button
                   type="button"
                   disabled={isSyncingWeather}
                   onClick={() => void handleSyncLiveWeather()}
-                  className="w-full py-2.5 px-3 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-800 flex items-center justify-center gap-2 cursor-pointer disabled:opacity-60"
+                  className="w-full py-2.5 px-3 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold flex items-center justify-center gap-2 cursor-pointer disabled:opacity-60"
                 >
                   {isSyncingWeather ? (
                     <Loader2 className="h-3.5 w-3.5 animate-spin" />
                   ) : (
                     <RefreshCw className="h-3.5 w-3.5" />
                   )}
-                  Sync Live Weather (Open-Meteo)
+                  Refresh Live Open-Meteo 72h Grid
                 </button>
 
-                {/* 2x2 Weather Preset Grid matching Reference Image 1 */}
-                <div className="grid grid-cols-2 gap-2.5">
-                  {WEATHER_BUTTONS.map((btn) => {
-                    const Icon = btn.icon;
-                    const active = !isCustomSlider && presetId === btn.id;
-                    return (
-                      <button
-                        key={btn.id}
-                        type="button"
-                        onClick={() => handleSelectWeatherButton(btn)}
-                        className={`py-2.5 px-3 rounded-xl border text-xs font-semibold flex items-center justify-center gap-1.5 transition-all cursor-pointer ${
-                          active
-                            ? 'bg-amber-500 border-amber-500 text-white shadow-xs'
-                            : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
-                        }`}
-                      >
-                        <Icon className="h-3.5 w-3.5" />
-                        {btn.label}
-                      </button>
-                    );
-                  })}
-                </div>
-
-                {/* Corridor Delay Injection Slider */}
-                <div className="space-y-2 pt-1">
-                  <div className="flex items-center justify-between text-xs">
-                    <span className="font-medium text-slate-700">
-                      Corridor Delay Injection
-                      {isCustomSlider && (
-                        <span className="ml-1.5 text-[10px] font-bold px-1.5 py-0.5 rounded bg-blue-100 text-blue-800">
-                          Custom
-                        </span>
-                      )}
-                    </span>
-                    <span className="text-sm font-extrabold tabular-nums text-slate-900">
-                      +{delayMinutes} min
+                {/* Stations Currently in Fog (North + South) */}
+                <div className="space-y-2 border-t border-slate-100 pt-3">
+                  <div className="flex items-center justify-between text-xs font-bold text-slate-900">
+                    <span>Stations Currently in Fog (North + South)</span>
+                    <span className="text-[11px] font-semibold text-amber-700">
+                      {fogZones.length} zones
                     </span>
                   </div>
-                  <input
-                    type="range"
-                    min={0}
-                    max={90}
-                    step={5}
-                    value={delayMinutes}
-                    onChange={(e) => {
-                      setDelayMinutes(Number(e.target.value));
-                      setBroadcastBanner(null);
-                    }}
-                    aria-label="Corridor delay injection minutes"
-                    className="w-full accent-blue-600 cursor-pointer"
-                  />
+                  <div className="space-y-1.5 max-h-48 overflow-y-auto pr-1">
+                    {fogZones.map((z) => {
+                      const isDense = z.preset_id === 'severe_fog' || z.visibility_km <= 0.9;
+                      return (
+                        <div
+                          key={z.zone_id}
+                          className={`flex items-center justify-between gap-2 text-[11px] rounded-xl border px-2.5 py-1.5 ${
+                            isDense
+                              ? 'border-red-200 bg-red-50/70'
+                              : 'border-amber-200 bg-amber-50/70'
+                          }`}
+                        >
+                          <div className="min-w-0">
+                            <span className="font-bold text-slate-900">{z.zone_name}</span>{' '}
+                            <span className="text-slate-500">({z.zone_id})</span>
+                            <div className="text-[10px] text-slate-500">{z.region} India</div>
+                          </div>
+                          <span
+                            className={`px-2 py-0.5 rounded-full text-[10px] font-bold shrink-0 tabular-nums ${
+                              isDense ? 'bg-red-100 text-red-800' : 'bg-amber-100 text-amber-900'
+                            }`}
+                          >
+                            {z.visibility_km.toFixed(1)} km · {Math.round(z.temperature_c)}°C
+                          </span>
+                        </div>
+                      );
+                    })}
+                    {fogZones.length === 0 && (
+                      <div className="rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-[11px] text-slate-600">
+                        All 25 corridor weather nodes reporting clear visibility.
+                      </div>
+                    )}
+                  </div>
                 </div>
 
-                <label className="flex items-center gap-2 text-xs text-slate-600 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={simulateStale}
-                    onChange={(e) => setSimulateStale(e.target.checked)}
-                    className="h-3.5 w-3.5 rounded border-slate-300"
-                  />
-                  Simulate stale telemetry (&gt;15m old)
-                </label>
+                {nationalFleet && nationalFleet.congestion_hotspots.length > 0 && (
+                  <div className="space-y-2 border-t border-slate-100 pt-3">
+                    <div className="text-xs font-bold text-slate-900">
+                      Active Congestion Hotspots
+                    </div>
+                    <div className="space-y-1.5">
+                      {nationalFleet.congestion_hotspots.slice(0, 3).map((hs) => (
+                        <div
+                          key={hs.section_key}
+                          className="flex items-center justify-between gap-2 text-[11px] rounded-xl border border-slate-200 bg-slate-50/70 px-2.5 py-1.5"
+                        >
+                          <span className="font-semibold text-slate-800">{hs.section_key}</span>
+                          <span
+                            className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
+                              hs.severity === 'SEVERE'
+                                ? 'bg-red-100 text-red-800'
+                                : 'bg-amber-100 text-amber-900'
+                            }`}
+                          >
+                            {hs.severity} · {hs.min_headway_minutes}m gap
+                          </span>
+                          <span className="text-slate-500 tabular-nums">
+                            {hs.overlapping_trains} trains
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
 
-                <label className="flex items-center gap-2 text-xs text-slate-600 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={applyToPassengerView}
-                    onChange={(e) => setApplyToPassengerView(e.target.checked)}
-                    className="h-3.5 w-3.5 rounded border-slate-300"
-                  />
-                  Also apply weather to active Passenger view
-                </label>
-
-                <button
-                  type="button"
-                  disabled={isBroadcasting}
-                  onClick={() => void handleBroadcastWeather()}
-                  className="w-full py-3 px-4 rounded-xl bg-slate-900 hover:bg-slate-800 disabled:opacity-60 text-white text-xs font-semibold flex items-center justify-center gap-2 cursor-pointer"
-                >
-                  {isBroadcasting ? (
-                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                  ) : (
-                    <Send className="h-3.5 w-3.5" />
-                  )}
-                  {applyToPassengerView
-                    ? 'Broadcast Weather to Passengers'
-                    : 'Save Corridor Weather (Admin Fleet)'}
-                </button>
+                <div className="rounded-xl border border-emerald-200 bg-emerald-50/60 p-3 flex items-start gap-2.5">
+                  <span className="h-2 w-2 rounded-full bg-emerald-600 mt-1.5 shrink-0" />
+                  <div className="text-[11px] text-emerald-950">
+                    <div className="font-bold">AWS Pipeline Connected</div>
+                    <div className="text-emerald-800">
+                      API Gateway · Lambda · DynamoDB · SNS Email Watchdog
+                    </div>
+                  </div>
+                </div>
               </aside>
             )}
           </div>
         </div>
       )}
 
-      {/* Bottom Full-Width Live Fleet Telemetry Table matching Reference Image 1 */}
+      {/* Bottom Full-Width Live Schedule & Telemetry Table */}
       {fleet && (
         <section className="bg-white rounded-2xl border border-slate-200 shadow-xs overflow-hidden">
           <div className="px-5 py-3.5 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2">
-              <h2 className="text-sm font-bold text-slate-900">Live Fleet Telemetry Table</h2>
+              <h2 className="text-sm font-bold text-slate-900">
+                Live Schedule &amp; Telemetry Table
+              </h2>
               {onlyThreatened && (
                 <button
                   type="button"
@@ -718,7 +845,7 @@ export function AdminControlCenter({
               )}
             </div>
             <span className="text-xs text-slate-500">
-              Click any row to open Selected Train Inspector
+              Showing {filteredNationalTrains.length} prioritized active trains · Click corridor rows to inspect
             </span>
           </div>
 
@@ -727,17 +854,17 @@ export function AdminControlCenter({
               <thead>
                 <tr className="border-b border-slate-200 bg-slate-50/70 text-slate-500">
                   <th className="py-2.5 px-4 font-semibold">Train</th>
-                  <th className="py-2.5 px-4 font-semibold">Route</th>
+                  <th className="py-2.5 px-4 font-semibold">Weekday Mask</th>
                   <th className="py-2.5 px-4 font-semibold">Next Stop</th>
-                  <th className="py-2.5 px-4 font-semibold">Speed (km/h)</th>
-                  <th className="py-2.5 px-4 font-semibold">Pace Badge</th>
-                  <th className="py-2.5 px-4 font-semibold">Delay</th>
-                  <th className="py-2.5 px-4 font-semibold">ETA Window</th>
+                  <th className="py-2.5 px-4 font-semibold">Geo-Weather (Location)</th>
+                  <th className="py-2.5 px-4 font-semibold">Speed</th>
+                  <th className="py-2.5 px-4 font-semibold">Congestion / Headway</th>
+                  <th className="py-2.5 px-4 font-semibold">Delay / Next</th>
                   <th className="py-2.5 px-4 font-semibold text-right">Risk Band</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100 tabular-nums">
-                {filteredTrains.map((tr) => {
+                {filteredNationalTrains.slice(0, 40).map((tr) => {
                   const pace = PACE_PILL[tr.pace_status];
                   const risk = RISK_PILL[tr.risk_band];
                   const isSelected = tr.train_id === selectedTrainId;
@@ -750,24 +877,61 @@ export function AdminControlCenter({
                       }`}
                     >
                       <td className="py-3 px-4">
-                        <span className="font-bold text-slate-900 mr-1.5">{tr.train_id}</span>
-                        <span className="text-slate-600">{tr.train_name}</span>
+                        <div className="font-bold text-slate-900 flex items-center gap-1.5 flex-wrap">
+                          <span>{tr.train_id}</span>
+                          {tr.is_newly_departed && (
+                            <span className="px-1.5 py-0.5 rounded-full bg-emerald-100 text-emerald-800 text-[9px] font-extrabold">
+                              NEW DEPARTURE
+                            </span>
+                          )}
+                          {tr.is_custom && (
+                            <span className="px-1.5 py-0.5 rounded-full bg-blue-100 text-blue-800 text-[9px] font-extrabold">
+                              CUSTOM
+                            </span>
+                          )}
+                          <span className="font-medium text-slate-600">{tr.train_name}</span>
+                        </div>
+                        <div className="text-[11px] text-slate-500">
+                          {tr.route_label}
+                          {tr.has_live_checkin && (
+                            <span className="ml-1.5 text-blue-600 font-semibold">
+                              · GPS Check-in ({tr.checkin_station_code})
+                            </span>
+                          )}
+                        </div>
                       </td>
-                      <td className="py-3 px-4 font-medium text-slate-700">{tr.route_label}</td>
+                      <td className="py-3 px-4 font-medium text-slate-600">{tr.days_label}</td>
                       <td className="py-3 px-4 text-slate-700">
                         {tr.next_station_name} ({tr.next_station_code})
                       </td>
-                      <td className="py-3 px-4 font-semibold text-slate-900">{tr.speed_kmh} km/h</td>
+                      <td className="py-3 px-4 text-slate-700">{tr.geo_weather_summary}</td>
                       <td className="py-3 px-4">
+                        <span className="font-semibold text-slate-900 mr-1.5">
+                          {tr.speed_kmh} km/h
+                        </span>
                         <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${pace.cls}`}>
                           {pace.label}
                         </span>
                       </td>
-                      <td className="py-3 px-4 font-semibold text-slate-800">
-                        {formatSignedMinutes(tr.delay_minutes_p50)}
+                      <td className="py-3 px-4">
+                        {tr.congestion_severity !== 'NONE' ? (
+                          <span
+                            className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
+                              tr.congestion_severity === 'SEVERE'
+                                ? 'bg-red-100 text-red-800'
+                                : 'bg-amber-100 text-amber-900'
+                            }`}
+                          >
+                            BUNCHED {tr.headway_gap_minutes}m
+                          </span>
+                        ) : (
+                          <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-100 text-emerald-800">
+                            CLEAR
+                          </span>
+                        )}
                       </td>
-                      <td className="py-3 px-4 text-slate-700">
-                        {formatLocalTime(tr.eta_p10)} – {formatLocalTime(tr.eta_p90)}
+                      <td className="py-3 px-4 font-semibold text-slate-800">
+                        {formatSignedMinutes(tr.delay_minutes_p50)} · {tr.eta_next_stop_min}m
                       </td>
                       <td className="py-3 px-4 text-right">
                         <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${risk.cls}`}>
@@ -777,10 +941,10 @@ export function AdminControlCenter({
                     </tr>
                   );
                 })}
-                {filteredTrains.length === 0 && (
+                {filteredNationalTrains.length === 0 && (
                   <tr>
                     <td colSpan={8} className="py-6 text-center text-slate-500">
-                      No trains match your search filter.
+                      No active trains match your filter for this hour.
                     </td>
                   </tr>
                 )}

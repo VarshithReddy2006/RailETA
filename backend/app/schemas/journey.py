@@ -100,6 +100,12 @@ class StationPropagation(FrozenSchemaModel):
     lat: float | None = Field(default=None, ge=-90.0, le=90.0)
     lng: float | None = Field(default=None, ge=-180.0, le=180.0)
     is_major_stop: bool | None = None
+    crossing_time_ist: str | None = Field(default=None, max_length=16)
+    visibility_km: float | None = Field(default=None, ge=0.0, le=50.0)
+    temperature_c: float | None = None
+    humidity_pct: int | None = Field(default=None, ge=0, le=100)
+    fog_level: Literal["CLEAR", "MIST_RISK", "DENSE_FOG"] | None = None
+    fog_label: str | None = Field(default=None, max_length=120)
 
     @model_validator(mode="after")
     def _check_station_quantiles(self) -> "StationPropagation":
@@ -158,5 +164,5 @@ class JourneyPlanResponse(FrozenSchemaModel):
     drivers: list[ExplanationDriver] = Field(default_factory=list)
     method: PredictionMethod
     model_version: str = Field(..., min_length=1, max_length=64)
-    scenario_source: Literal["DEFAULT", "ADMIN_BROADCAST", "USER"] = "DEFAULT"
+    scenario_source: Literal["DEFAULT", "ADMIN_BROADCAST", "GEO_WEATHER", "USER"] = "DEFAULT"
     warnings: list[str] = Field(default_factory=list)

@@ -10,6 +10,7 @@ VoiceIntentName = Literal[
     "train_delay",
     "connection_risk",
     "alternatives",
+    "catch_up",
     "unknown",
 ]
 
@@ -27,5 +28,9 @@ class VoiceQueryResponse(FrozenSchemaModel):
     train_id: str | None = None
     data_source: str | None = Field(
         default=None, description="Provenance of the facts used: LIVE, HISTORICAL or SIMULATED."
+    )
+    awaiting: Literal["missed_station"] | None = Field(
+        default=None,
+        description="Optional follow-up slot the assistant is asking the passenger to provide next.",
     )
     warnings: list[str] = Field(default_factory=list)

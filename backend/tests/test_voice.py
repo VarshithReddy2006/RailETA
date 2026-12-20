@@ -376,3 +376,212 @@ def test_fenced_json_and_super_fast_name_are_parsed():
 def test_payload_size_limit_only_applies_to_exact_voice_path(client):
     resp = client.post("/foo/v1/voice/query", content=b"x" * 40_000, headers={"Content-Type": "application/json"})
     assert resp.status_code == 413
+
+
+def test_unknown_template_lists_supported_capabilities():
+    en = template_answer({"kind": "unknown"}, "en-IN").lower()
+    hi = template_answer({"kind": "unknown"}, "hi-IN")
+    assert "connection risk" in en and "alternative trains" in en
+    assert "कनेक्शन" in hi and "वैकल्पिक" in hi
+
+
+def test_prompts_reject_catchup_misclassification_and_jargon():
+    from app.services.voice_answer import _PHRASE_SYSTEM, _phrase_system_for_kind
+    from app.services.voice_intent import _SYSTEM_PROMPT
+
+    assert "catch_up" in _SYSTEM_PROMPT
+    assert "percentile" in _PHRASE_SYSTEM.lower()
+    assert "short by" in _PHRASE_SYSTEM.lower()
+
+    catchup_prompt = _phrase_system_for_kind("catch_up", "English").lower()
+    no_catchup_prompt = _phrase_system_for_kind("no_catchup", "English").lower()
+    assert "no live traffic" in catchup_prompt
+    assert "optional backup train" in catchup_prompt
+    assert "none of the upcoming stations look catchable" not in catchup_prompt
+    assert "none of the upcoming stations look catchable" in no_catchup_prompt
+
+
+def test_catch_up_without_journey_asks_to_plan_first(client):
+    use(FakeSarvam(intent={"intent": "catch_up", "train_number": None}))
+    body = query(client).json()
+    assert body["intent"] == "catch_up"
+    assert "plan your journey" in body["answer_text"]
+
+
+def test_catch_up_with_journey_returns_estimate_and_disclaimer(client):
+    journey = plan_journey(client)
+    # Turn 1: passenger doesn't name a station -> assistant must ask instead of assuming origin.
+    use(FakeSarvam(
+        transcript="which station should I go to to catch up with my train",
+        intent={"intent": "catch_up", "train_number": None, "station_name": None},
+    ))
+    turn1 = query(client, f"?journey_id={journey.journey_id}").json()
+    assert turn1["intent"] == "catch_up"
+    assert turn1["awaiting"] == "missed_station"
+    assert "which station" in turn1["answer_text"].lower()
+    assert journey.train_id in turn1["answer_text"]
+
+    # Turn 2: short follow-up naming a mid-route stop -> matches directly and returns catch-up estimate.
+    missed = journey.sections[1]
+    use(FakeSarvam(
+        transcript=missed.station_code,
+        intent={"intent": "unknown"},  # Ensures fast direct station matching works without LLM guessing.
+    ))
+    turn2 = query(client, f"?journey_id={journey.journey_id}&pending_intent=catch_up").json()
+    assert turn2["intent"] == "catch_up"
+    assert turn2["awaiting"] is None
+    assert "no live traffic" in turn2["answer_text"].lower()
+    assert "ntes" in turn2["answer_text"].lower()
+
+
+def test_catch_up_single_shot_with_station_skips_clarification(client):
+    journey = plan_journey(client)
+    missed = journey.sections[0]
+    use(FakeSarvam(
+        transcript=f"I missed my train at {missed.station_name}, where can I catch up",
+        intent={"intent": "catch_up", "train_number": None, "station_name": missed.station_name},
+    ))
+    body = query(client, f"?journey_id={journey.journey_id}").json()
+    assert body["intent"] == "catch_up"
+    assert body["awaiting"] is None
+    assert "no live traffic" in body["answer_text"].lower()
+
+
+def test_catch_up_unknown_station_reasks_with_examples(client):
+    journey = plan_journey(client)
+    use(FakeSarvam(
+        transcript="I missed it at Atlantis",
+        intent={"intent": "catch_up", "train_number": None, "station_name": "Atlantis"},
+    ))
+    body = query(client, f"?journey_id={journey.journey_id}").json()
+    assert body["intent"] == "catch_up"
+    assert body["awaiting"] == "missed_station"
+    assert "atlantis" in body["answer_text"].lower()
+
+
+def test_catch_up_final_stop_has_no_later_stops(client):
+    journey = plan_journey(client)
+    final_stop = journey.sections[-1]
+    use(FakeSarvam(
+        transcript=f"I missed it at {final_stop.station_name}",
+        intent={"intent": "catch_up", "train_number": None, "station_name": final_stop.station_code},
+    ))
+    body = query(client, f"?journey_id={journey.journey_id}").json()
+    assert body["intent"] == "catch_up"
+    assert body["awaiting"] is None
+    assert "final stop" in body["answer_text"].lower()
+
+
+def test_resolve_station_in_journey_matches_code_and_partial_name(client):
+    from app.services.voice_intent import resolve_station_in_journey
+
+    journey = plan_journey(client)
+    first = journey.sections[0]
+    second = journey.sections[1]
+    assert resolve_station_in_journey(first.station_code.lower(), journey) == first.station_code
+    token = second.station_name.split()[0]
+    if token.upper() not in ("NEW", "OLD", "SRI", "EAST", "WEST"):
+        assert resolve_station_in_journey(token, journey) == second.station_code
+    assert resolve_station_in_journey("Nowhereville", journey) is None
+
+
+def test_ask_missed_station_hindi_template():
+    text = template_answer({"kind": "ask_missed_station", "train": "12728"}, "hi-IN")
+    assert "12728" in text and "किस स्टेशन" in text
+
+
+def test_catch_up_hindi_template_mentions_disclaimer_and_ntes():
+    facts = {
+        "kind": "catch_up",
+        "train": "12728",
+        "simulated": True,
+        "options": [
+            {
+                "station_code": "KZJ",
+                "station_name": "Kazipet Jn",
+                "est_road_minutes": 42,
+                "est_road_km": 28.0,
+                "train_eta_p10_ist": "19:30",
+            }
+        ],
+    }
+    text = template_answer(facts, "hi-IN")
+    assert "KZJ" in text and "42" in text and "NTES" in text and "लाइव ट्रैफिक नहीं" in text
+
+
+def test_catch_up_phrasing_requires_road_minutes():
+    facts = {
+        "kind": "catch_up",
+        "train": "12728",
+        "simulated": True,
+        "options": [
+            {
+                "station_code": "KZJ",
+                "station_name": "Kazipet Jn",
+                "est_road_minutes": 42,
+                "est_road_km": 28.0,
+                "train_eta_p10_ist": "19:30",
+            }
+        ],
+        "alternative_trains": [
+            {
+                "train_id": "12740",
+                "train_name": "Garib Rath",
+                "departs_ist": "20:30",
+                "same_day": True,
+            }
+        ],
+    }
+    fake = FakeSarvam(phrased="Go to Kazipet Jn (no live traffic, check NTES).")
+    out = phrase_answer(fake, facts, "en-IN")
+    assert "42 min" in out
+    assert "12740" in out
+    assert "today" in out.lower()
+
+
+def test_no_catchup_template_recommends_switching_and_alternative_train():
+    facts = {
+        "kind": "no_catchup",
+        "train": "12728",
+        "simulated": True,
+        "next_closest_stop": {
+            "station_code": "SC",
+            "station_name": "SECUNDERABAD JN",
+            "margin_minutes": -18,
+        },
+        "alternative_trains": [
+            {
+                "train_id": "12740",
+                "train_name": "Garib Rath",
+                "departs_ist": "20:30",
+                "same_day": True,
+            }
+        ],
+    }
+    en = template_answer(facts, "en-IN")
+    assert "none of the upcoming stations look catchable" in en.lower()
+    assert "switch to another train" in en.lower()
+    assert "SECUNDERABAD JN" in en and "18 min" in en
+    assert "Garib Rath" in en and "12740" in en and "today" in en.lower()
+
+    hi = template_answer(facts, "hi-IN")
+    assert "दूसरी ट्रेन" in hi and "12740" in hi and "आज" in hi
+
+
+def test_no_catchup_phrasing_requires_alternative_train_id():
+    facts = {
+        "kind": "no_catchup",
+        "train": "12728",
+        "simulated": True,
+        "alternative_trains": [
+            {
+                "train_id": "12740",
+                "train_name": "Garib Rath",
+                "departs_ist": "20:30",
+                "same_day": False,
+            }
+        ],
+    }
+    fake = FakeSarvam(phrased="None of the stops are reachable, take another train.")
+    out = phrase_answer(fake, facts, "en-IN")
+    assert "12740" in out and "tomorrow" in out.lower()

@@ -34,6 +34,11 @@ export function ContextBar({ data }: ContextBarProps) {
               Admin Corridor Weather Broadcast
             </span>
           )}
+          {data.scenario_source === 'GEO_WEATHER' && (
+            <span className="inline-flex items-center gap-1 rounded-full bg-sky-50 px-2.5 py-0.5 text-[11px] font-semibold text-sky-800 border border-sky-200">
+              Live 25-Zone Open-Meteo Route Weather
+            </span>
+          )}
         </div>
         <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-slate-500">
           <span>Journey Date: {data.journey_date}</span>

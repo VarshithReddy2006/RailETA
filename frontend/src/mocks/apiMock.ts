@@ -4,6 +4,14 @@ import {
   resolveJourneyStations,
   type ResolvedStop,
 } from '../data/indiaRailData';
+import {
+  compareMockCorridorTrains,
+  getMockNationalFleet,
+  getMockNationalTrainDetail,
+  getMockWeatherGrid,
+  loadMockCheckins,
+  submitMockCheckin,
+} from './nationalMock';
 import type {
   AdminFleetResponse,
   AdminWeatherConfig,
@@ -14,14 +22,20 @@ import type {
   FleetTrainCreateRequest,
   FleetTrainStatus,
   HealthResponse,
+  JourneyCompareRequest,
+  JourneyCompareResponse,
   JourneyPlanRequest,
   JourneyPlanResponse,
+  NationalFleetResponse,
   PaceStatus,
   RiskBand,
   ScenarioPresetId,
   SimulateRequest,
   VoiceQueryResponse,
   StationPropagation,
+  TrainCheckinRequest,
+  TrainCheckinResponse,
+  WeatherGridResponse,
 } from '../types/api';
 
 const storedJourneys = new Map<string, JourneyPlanResponse>();
@@ -193,6 +207,30 @@ async function buildDynamicMockResponse(
     const p10Delay = Math.max(0, p50Delay - Math.round(spread * 0.55));
     const p90Delay = p50Delay + spread;
 
+    const istHour = Number(
+      new Date(scheduledIso).toLocaleTimeString('en-GB', {
+        timeZone: 'Asia/Kolkata',
+        hour: '2-digit',
+        hour12: false,
+      })
+    );
+    const istTimeStr = new Date(scheduledIso).toLocaleTimeString('en-GB', {
+      timeZone: 'Asia/Kolkata',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false,
+    });
+    const earlyMorning = istHour >= 2 && istHour <= 7;
+    const fogLevel: StationPropagation['fog_level'] =
+      inFogZone && st.la >= 23.0
+        ? 'DENSE_FOG'
+        : inFogZone || (earlyMorning && st.la < 23.0)
+          ? 'MIST_RISK'
+          : 'CLEAR';
+    const visKm = fogLevel === 'DENSE_FOG' ? 0.35 : fogLevel === 'MIST_RISK' ? 1.8 : 9.4;
+    const tempC = st.la >= 23.0 ? (earlyMorning ? 11 : 17) : earlyMorning ? 17 : 25;
+    const humidityPct = fogLevel === 'DENSE_FOG' ? 96 : fogLevel === 'MIST_RISK' ? 94 : 58;
+
     return {
       station_code: st.c,
       station_name: st.n,
@@ -202,10 +240,21 @@ async function buildDynamicMockResponse(
       predicted_p90: addMinutesIso(scheduledIso, p90Delay),
       dwell_minutes: dwell,
       delay_minutes_p50: p50Delay,
-      is_disrupted: inFogZone,
+      is_disrupted: inFogZone || fogLevel !== 'CLEAR',
       lat: st.la,
       lng: st.ln,
       is_major_stop: true,
+      crossing_time_ist: istTimeStr,
+      visibility_km: visKm,
+      temperature_c: tempC,
+      humidity_pct: humidityPct,
+      fog_level: fogLevel,
+      fog_label:
+        fogLevel === 'DENSE_FOG'
+          ? `Dense Fog · ${visKm.toFixed(1)} km`
+          : fogLevel === 'MIST_RISK'
+            ? `Morning/Night Mist · ${visKm.toFixed(1)} km`
+            : `Clear · ${visKm.toFixed(1)} km`,
     };
   });
 
@@ -356,10 +405,14 @@ export const mockApi = {
     const id = `jr_${Math.random().toString(36).slice(2, 8)}`;
     const hasSaved = hasSavedMockWeather();
     const corridor = !req.scenario && req.apply_corridor_weather && hasSaved ? loadMockWeather() : null;
-    const delay = req.scenario?.initial_delay_minutes ?? corridor?.initial_delay_minutes ?? 0;
-    const preset = req.scenario?.preset_id ?? corridor?.preset_id ?? 'clear';
+    const chk = !req.scenario && req.apply_corridor_weather && !hasSaved
+      ? loadMockCheckins()[req.train_id.trim().toUpperCase()]
+      : undefined;
+    const delay = req.scenario?.initial_delay_minutes ?? corridor?.initial_delay_minutes ?? chk?.delay_minutes ?? 0;
+    const preset: ScenarioPresetId =
+      req.scenario?.preset_id ?? corridor?.preset_id ?? (chk && chk.delay_minutes >= 15 ? 'moderate_delay' : 'clear');
     const stale = req.scenario?.simulate_stale ?? corridor?.simulate_stale ?? false;
-    const scenarioSource = req.scenario
+    const scenarioSource = req.scenario || chk
       ? 'USER'
       : corridor
         ? 'ADMIN_BROADCAST'
@@ -483,6 +536,46 @@ export const mockApi = {
     const list = loadCustomTrains().filter((t) => t.train_id.toUpperCase() !== upper);
     saveCustomTrains(list);
     return buildMockAdminFleet(loadMockWeather());
+  },
+
+  async getNationalFleet(params?: {
+    simTimeIso?: string;
+    weatherMode?: 'LIVE_GRID' | 'ADMIN_OVERRIDE';
+    trainType?: string;
+    search?: string;
+    limit?: number;
+  }): Promise<NationalFleetResponse> {
+    return getMockNationalFleet({
+      ...params,
+      adminWeather: loadMockWeather(),
+    });
+  },
+
+  async getNationalTrainDetail(
+    trainId: string,
+    params?: { simTimeIso?: string; weatherMode?: 'LIVE_GRID' | 'ADMIN_OVERRIDE' }
+  ): Promise<FleetTrainStatus> {
+    return getMockNationalTrainDetail(trainId, loadMockWeather(), params?.weatherMode);
+  },
+
+  async syncWeatherGrid(): Promise<WeatherGridResponse> {
+    return getMockWeatherGrid();
+  },
+
+  async submitTrainCheckin(
+    trainId: string,
+    payload: TrainCheckinRequest
+  ): Promise<TrainCheckinResponse> {
+    return submitMockCheckin(trainId, payload);
+  },
+
+  async compareCorridorTrains(payload: JourneyCompareRequest): Promise<JourneyCompareResponse> {
+    return compareMockCorridorTrains(
+      payload.origin_station,
+      payload.destination_station,
+      payload.journey_date,
+      payload.limit ?? 8
+    );
   },
 };
 
