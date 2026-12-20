@@ -577,3 +577,76 @@ class JourneyRepository:
             if exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
                 return False
             raise
+
+    def save_weather_grid(self, grid_payload: Mapping[str, Any]) -> dict[str, Any]:
+        """Persist the 25-zone Open-Meteo geo-weather snapshot."""
+        now_iso = normalize_utc_iso()
+        item: dict[str, Any] = {
+            "PK": "CORRIDOR#WEATHER_GRID",
+            "SK": "CURRENT",
+            "entity_type": "WEATHER_GRID",
+            "updated_at": now_iso,
+            "payload": _to_json_compatible(grid_payload),
+        }
+        self._table.put_item(Item=_to_dynamo_value(item))
+        return item
+
+    def get_weather_grid(self) -> dict[str, Any] | None:
+        """Load the persisted 25-zone weather grid if present."""
+        raw = self._table.get_item(
+            Key={"PK": "CORRIDOR#WEATHER_GRID", "SK": "CURRENT"},
+            ConsistentRead=True,
+        ).get("Item")
+        if not raw:
+            return None
+        parsed = _from_dynamo_value(raw)
+        payload = parsed.get("payload")
+        return payload if isinstance(payload, dict) else None
+
+    def save_train_checkin(
+        self,
+        train_id: str,
+        observed_at: datetime | str,
+        checkin_payload: Mapping[str, Any],
+        *,
+        ttl_seconds: int = 86400,
+    ) -> dict[str, Any]:
+        """Persist a non-PII station-snapped passenger check-in at ``TRAIN#{id} / UPDATE#{ts}``."""
+        clean_train = _require_identifier(train_id.upper(), "train_id")
+        clean_payload = _normalize_timestamp_fields(_to_json_compatible(checkin_payload))
+        if not isinstance(clean_payload, dict):
+            raise TypeError("checkin_payload must be a mapping.")
+        if "lat" in clean_payload or "lng" in clean_payload:
+            raise ValueError("Raw GPS coordinates must not be persisted in train check-ins.")
+        ts_iso = normalize_utc_iso(observed_at)
+        ttl = int(datetime.now(timezone.utc).timestamp()) + max(60, int(ttl_seconds))
+        item: dict[str, Any] = {
+            "PK": f"TRAIN#{clean_train}",
+            "SK": f"UPDATE#{ts_iso}",
+            "entity_type": "TRAIN_CHECKIN",
+            "train_id": clean_train,
+            "observed_at": ts_iso,
+            "ttl": ttl,
+            "payload": clean_payload,
+        }
+        self._table.put_item(Item=_to_dynamo_value(item))
+        return _from_dynamo_value(item)
+
+    def get_latest_train_checkin(self, train_id: str) -> dict[str, Any] | None:
+        """Load the latest non-expired check-in for a train."""
+        clean_train = _require_identifier(train_id.upper(), "train_id")
+        now_epoch = int(datetime.now(timezone.utc).timestamp())
+        response = self._table.query(
+            KeyConditionExpression=Key("PK").eq(f"TRAIN#{clean_train}") & Key("SK").begins_with("UPDATE#"),
+            ConsistentRead=True,
+            ScanIndexForward=False,
+            Limit=5,
+        )
+        for item in response.get("Items") or []:
+            if self._is_expired(item, now_epoch):
+                continue
+            parsed = _from_dynamo_value(item)
+            payload = parsed.get("payload")
+            if isinstance(payload, dict):
+                return payload
+        return None

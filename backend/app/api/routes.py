@@ -27,6 +27,7 @@ from app.schemas import (
     ExplanationDriver,
     JourneyPlanRequest,
     JourneyPlanResponse,
+    ScenarioPresetId,
     SimulateRequest,
     SourceProvenance,
     TrainUpdatesResponse,
@@ -51,8 +52,11 @@ from app.services import (
     get_train_updates,
     propagate_route,
 )
+from app.services.congestion_service import get_route_fog_congestion_cascade
 from app.services.data_provider import TimestampOrderError, load_sample_updates
 from app.services.fleet_service import get_active_weather_with_source, resolve_custom_fleet_route
+from app.services.geo_weather_service import resolve_route_geo_weather
+from app.services.space_time_weather import evaluate_route_crossing_weather
 
 router = APIRouter()
 logger = logging.getLogger("raileta")
@@ -248,7 +252,7 @@ def _build_plan_response(
     initial_delay_minutes: int | None,
     disruption_factor: float | None,
     simulate_stale: bool,
-    scenario_source: Literal["DEFAULT", "ADMIN_BROADCAST", "USER"] = "DEFAULT",
+    scenario_source: Literal["DEFAULT", "ADMIN_BROADCAST", "GEO_WEATHER", "USER"] = "DEFAULT",
     repo: JourneyRepository | None = None,
 ) -> tuple[JourneyPlanResponse, bool]:
     is_custom_route = False
@@ -335,6 +339,29 @@ def _build_plan_response(
     )
     warnings.extend(propagation.warnings)
 
+    enriched_sections = list(propagation.sections)
+    try:
+        st_eval = evaluate_route_crossing_weather(route.get("stops", []), journey_date)
+        by_code = {c.station_code.upper(): c for c in st_eval.per_stop}
+        enriched_sections = [
+            sec.model_copy(
+                update={
+                    "crossing_time_ist": c.crossing_time_ist,
+                    "visibility_km": c.visibility_km,
+                    "temperature_c": c.temperature_c,
+                    "humidity_pct": c.humidity_pct,
+                    "fog_level": c.fog_level,
+                    "fog_label": c.fog_label,
+                    "is_disrupted": bool(sec.is_disrupted or c.fog_level != "CLEAR"),
+                }
+            )
+            if (c := by_code.get(sec.station_code.upper())) is not None
+            else sec
+            for sec in propagation.sections
+        ]
+    except Exception:
+        logger.debug("Crossing-hour weather enrichment skipped.", exc_info=True)
+
     connection_assessment: ConnectionAssessment | None = None
     alternatives = []
     if connection_input is not None:
@@ -371,7 +398,7 @@ def _build_plan_response(
         status="PREDICTED",
         source=provenance,
         arrival=propagation.arrival,
-        sections=propagation.sections,
+        sections=enriched_sections,
         connection=connection_assessment,
         alternatives=alternatives,
         drivers=drivers,
@@ -395,14 +422,76 @@ def plan_journey(
     if scenario is None:
         if body.apply_corridor_weather:
             active_weather, has_admin_broadcast = get_active_weather_with_source(repo)
-            scenario_mode = "SIMULATED"
-            preset_id = active_weather.preset_id
-            delay_arg = active_weather.initial_delay_minutes
-            disruption_arg = active_weather.disruption_factor
-            simulate_stale = active_weather.simulate_stale
-            scenario_source: Literal["DEFAULT", "ADMIN_BROADCAST", "USER"] = (
-                "ADMIN_BROADCAST" if has_admin_broadcast else "DEFAULT"
-            )
+            if has_admin_broadcast:
+                scenario_mode = "SIMULATED"
+                preset_id = active_weather.preset_id
+                delay_arg = active_weather.initial_delay_minutes
+                disruption_arg = active_weather.disruption_factor
+                simulate_stale = active_weather.simulate_stale
+                scenario_source: Literal["DEFAULT", "ADMIN_BROADCAST", "GEO_WEATHER", "USER"] = "ADMIN_BROADCAST"
+            else:
+                latest_checkin = repo.get_latest_train_checkin(body.train_id)
+                geo_preset = ScenarioPresetId.CLEAR
+                geo_factor = 1.0
+                geo_delay = 0
+                try:
+                    preview_route = get_route_for_journey(
+                        body.train_id, body.origin_station, body.destination_station, body.journey_date
+                    )
+                    _, geo_preset, geo_factor, geo_delay = resolve_route_geo_weather(
+                        repo, preview_route.get("stops", [])
+                    )
+                    st_eval = evaluate_route_crossing_weather(
+                        preview_route.get("stops", []), body.journey_date
+                    )
+                    if st_eval.source_name == "OPEN_METEO_HOURLY" or st_eval.worst_preset == ScenarioPresetId.SEVERE_FOG:
+                        if st_eval.recommended_delay_minutes > geo_delay:
+                            geo_delay = st_eval.recommended_delay_minutes
+                        if geo_preset == ScenarioPresetId.CLEAR and st_eval.worst_preset != ScenarioPresetId.CLEAR:
+                            geo_preset = st_eval.worst_preset
+                            geo_factor = max(
+                                geo_factor,
+                                1.4 if st_eval.worst_preset == ScenarioPresetId.SEVERE_FOG else 1.2,
+                            )
+                    section_pairs = {
+                        (str(s["from_station"]).upper(), str(s["to_station"]).upper())
+                        for s in preview_route.get("sections", [])
+                    }
+                    if geo_preset != ScenarioPresetId.CLEAR:
+                        geo_delay += get_route_fog_congestion_cascade(repo, section_pairs)
+                except RouteNotFoundError:
+                    pass
+
+                if latest_checkin is not None:
+                    checkin_delay = int(latest_checkin.get("delay_minutes", 0))
+                    scenario_mode = "SIMULATED"
+                    delay_arg = max(checkin_delay, geo_delay)
+                    preset_id = (
+                        geo_preset
+                        if geo_preset != ScenarioPresetId.CLEAR
+                        else (
+                            ScenarioPresetId.MODERATE_DELAY
+                            if checkin_delay >= 15
+                            else ScenarioPresetId.CLEAR
+                        )
+                    )
+                    disruption_arg = max(geo_factor, 1.15 if delay_arg >= 15 else 1.0)
+                    simulate_stale = False
+                    scenario_source = "USER"
+                elif geo_preset != ScenarioPresetId.CLEAR or geo_delay > 0:
+                    scenario_mode = "SIMULATED"
+                    preset_id = geo_preset
+                    delay_arg = geo_delay
+                    disruption_arg = geo_factor
+                    simulate_stale = False
+                    scenario_source = "GEO_WEATHER"
+                else:
+                    scenario_mode = "SIMULATED"
+                    preset_id = active_weather.preset_id
+                    delay_arg = active_weather.initial_delay_minutes
+                    disruption_arg = active_weather.disruption_factor
+                    simulate_stale = active_weather.simulate_stale
+                    scenario_source = "DEFAULT"
         else:
             scenario_mode = "SIMULATED"
             preset_id = None

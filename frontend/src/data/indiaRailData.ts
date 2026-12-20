@@ -13,6 +13,7 @@ export interface IndiaTrain {
   num: string;
   name: string;
   type: string;
+  days?: string;
   durM: number;
   stops: RawTrainStop[];
 }

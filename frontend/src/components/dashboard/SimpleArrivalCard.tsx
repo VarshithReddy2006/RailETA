@@ -50,7 +50,7 @@ export function SimpleArrivalCard({ data }: SimpleArrivalCardProps) {
       </div>
 
       <p className="text-sm text-slate-600">
-        Usually arrives between{' '}
+        Expected window between{' '}
         <strong className="text-slate-900 tabular-nums">
           {formatLocalTime(arrival.p10)} – {formatLocalTime(arrival.p90)}
         </strong>{' '}
@@ -58,6 +58,34 @@ export function SimpleArrivalCard({ data }: SimpleArrivalCardProps) {
           (Scheduled: {formatLocalTime(arrival.scheduled_at)})
         </span>
       </p>
+
+      {/* Plain-English Arrival Summary Boxes (Earliest / Expected / Worst Case) */}
+      <div className="grid grid-cols-3 gap-2 pt-0.5">
+        <div className="rounded-xl border border-slate-200 bg-slate-50 px-2.5 py-2 text-center">
+          <div className="text-[10px] font-semibold uppercase tracking-wide text-slate-500">
+            Earliest
+          </div>
+          <div className="text-sm font-bold text-slate-900 tabular-nums">
+            {formatLocalTime(arrival.p10)}
+          </div>
+        </div>
+        <div className="rounded-xl border border-slate-900/15 bg-slate-900/5 px-2.5 py-2 text-center">
+          <div className="text-[10px] font-semibold uppercase tracking-wide text-slate-700">
+            Expected
+          </div>
+          <div className="text-sm font-extrabold text-slate-950 tabular-nums">
+            {formatLocalTime(arrival.p50)}
+          </div>
+        </div>
+        <div className="rounded-xl border border-amber-200 bg-amber-50/70 px-2.5 py-2 text-center">
+          <div className="text-[10px] font-semibold uppercase tracking-wide text-amber-800">
+            Worst Case
+          </div>
+          <div className="text-sm font-bold text-amber-950 tabular-nums">
+            {formatLocalTime(arrival.p90)}
+          </div>
+        </div>
+      </div>
 
       {/* Simple Visual Time Window Bar (No confusing graph axes) */}
       <div className="pt-1 space-y-1.5">
@@ -79,7 +107,7 @@ export function SimpleArrivalCard({ data }: SimpleArrivalCardProps) {
             <Clock className="h-3 w-3" />
             Scheduled {formatLocalTime(arrival.scheduled_at)}
           </span>
-          <span>Latest likely {formatLocalTime(arrival.p90)}</span>
+          <span>Worst case fog {formatLocalTime(arrival.p90)}</span>
         </div>
       </div>
     </section>

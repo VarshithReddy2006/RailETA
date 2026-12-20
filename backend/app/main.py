@@ -23,6 +23,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from app.api.admin_routes import admin_router
 from app.api.routes import router, validate_runtime_config
+from app.api.schedule_routes import checkin_public_router, schedule_admin_router
 from app.contract import load_openapi_examples
 from app.schemas import ErrorDetail, ErrorEnvelope, HealthResponse
 
@@ -368,6 +369,8 @@ def create_app() -> FastAPI:
     _register_exception_handlers(app)
     app.include_router(router)
     app.include_router(admin_router)
+    app.include_router(schedule_admin_router)
+    app.include_router(checkin_public_router)
 
     @app.get("/health", response_model=HealthResponse)
     def health() -> HealthResponse:

@@ -82,18 +82,22 @@ export function LiveCorridorMap({ data }: LiveCorridorMapProps) {
       opacity: 0.85,
     }).addTo(map);
 
-    // Highlight disrupted / fog segments
+    // Highlight Clear vs Mist vs Dense Fog segments along railway track
     for (let i = 0; i < points.length - 1; i++) {
-      if (points[i].section.is_disrupted || points[i + 1].section.is_disrupted) {
+      const a = points[i].section;
+      const b = points[i + 1].section;
+      const isDense = a.fog_level === 'DENSE_FOG' || b.fog_level === 'DENSE_FOG';
+      const isMist = !isDense && (a.fog_level === 'MIST_RISK' || b.fog_level === 'MIST_RISK' || a.is_disrupted || b.is_disrupted);
+      if (isDense || isMist) {
         L.polyline(
           [
             [points[i].coords.lat, points[i].coords.lng],
             [points[i + 1].coords.lat, points[i + 1].coords.lng],
           ],
           {
-            color: '#f59e0b',
-            weight: 8,
-            opacity: 0.55,
+            color: isDense ? '#dc2626' : '#f59e0b',
+            weight: 7,
+            opacity: 0.6,
             dashArray: '8 6',
           }
         ).addTo(map);
@@ -104,11 +108,13 @@ export function LiveCorridorMap({ data }: LiveCorridorMapProps) {
     points.forEach(({ section, coords }, idx) => {
       const isEndpoint = idx === 0 || idx === points.length - 1;
       const isMajor = isEndpoint || section.is_major_stop !== false;
+      const isDense = section.fog_level === 'DENSE_FOG';
+      const isMist = !isDense && (section.fog_level === 'MIST_RISK' || section.is_disrupted);
 
       const marker = L.circleMarker([coords.lat, coords.lng], {
-        radius: isEndpoint ? 8 : isMajor ? 5.5 : 3.5,
-        fillColor: section.is_disrupted ? '#f59e0b' : isEndpoint ? '#0f172a' : '#ffffff',
-        color: section.is_disrupted ? '#b45309' : '#0f172a',
+        radius: isEndpoint ? 8 : isDense ? 6.5 : isMajor ? 5.5 : 3.5,
+        fillColor: isDense ? '#dc2626' : isMist ? '#f59e0b' : isEndpoint ? '#059669' : '#ffffff',
+        color: isDense ? '#991b1b' : isMist ? '#b45309' : '#0f172a',
         weight: isMajor ? 2.5 : 1.5,
         fillOpacity: 1,
       }).addTo(map);
@@ -117,16 +123,25 @@ export function LiveCorridorMap({ data }: LiveCorridorMapProps) {
         section.delay_minutes_p50 > 0
           ? `${formatSignedMinutes(section.delay_minutes_p50)} late`
           : 'On time';
+      const wxLine =
+        section.visibility_km != null
+          ? `<div style="margin-top:3px;font-size:11px;color:#334155;">Crossing ${
+              section.crossing_time_ist ?? formatLocalTime(section.scheduled_arrival)
+            } IST · ${section.visibility_km.toFixed(1)} km vis${
+              section.humidity_pct != null ? ` · ${section.humidity_pct}% RH` : ''
+            }</div>`
+          : '';
 
       marker.bindPopup(
-        `<div style="font-family: Inter, sans-serif; min-width: 165px;">
+        `<div style="font-family: Inter, sans-serif; min-width: 175px;">
           <div style="font-weight: 700; font-size: 13px; color: #0f172a;">${section.station_name} (${section.station_code})</div>
           <div style="font-size: 12px; color: #475569; margin-top: 4px;">
             Scheduled: <strong>${formatLocalTime(section.scheduled_arrival)}</strong><br/>
             Expected: <strong>${formatLocalTime(section.predicted_p50)}</strong>
           </div>
+          ${wxLine}
           <div style="margin-top: 5px; font-size: 11px; font-weight: 600; color: ${
-            section.delay_minutes_p50 > 20 ? '#b45309' : '#047857'
+            section.delay_minutes_p50 > 20 || isDense ? '#b91c1c' : isMist ? '#b45309' : '#047857'
           };">${delayText}</div>
         </div>`
       );
@@ -208,12 +223,16 @@ export function LiveCorridorMap({ data }: LiveCorridorMapProps) {
           )}
           <span
             className={`text-[11px] font-bold px-2.5 py-1 rounded-full border ${
-              data.source.type === 'LIVE'
+              data.source.type === 'LIVE' || data.scenario_source === 'GEO_WEATHER'
                 ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
-                : 'bg-amber-50 text-amber-900 border-amber-300'
+                : 'bg-sky-50 text-sky-900 border-sky-200'
             }`}
           >
-            {data.source.type === 'LIVE' ? 'LIVE TRACK' : 'SIMULATED TRACK'}
+            {data.source.type === 'LIVE'
+              ? 'LIVE CORRIDOR'
+              : data.scenario_source === 'GEO_WEATHER'
+                ? 'OPEN-METEO FORECAST'
+                : 'WEATHER-AWARE ROUTE'}
           </span>
         </div>
       </div>
@@ -244,9 +263,19 @@ export function LiveCorridorMap({ data }: LiveCorridorMapProps) {
       </div>
 
       <div className="px-4 py-2 bg-slate-50 border-t border-slate-200 text-[11px] text-slate-500 flex flex-wrap items-center justify-between gap-2">
-        <span>
-          Mapped <strong>{points.length} stations</strong> along your route · Tap any station pin
-          for times
+        <span className="inline-flex flex-wrap items-center gap-3">
+          <span>
+            Mapped <strong>{points.length} stations</strong>
+          </span>
+          <span className="inline-flex items-center gap-1">
+            <span className="h-2 w-2 rounded-full bg-emerald-600" /> Clear Track
+          </span>
+          <span className="inline-flex items-center gap-1">
+            <span className="h-2 w-2 rounded-full bg-amber-500" /> Mist
+          </span>
+          <span className="inline-flex items-center gap-1">
+            <span className="h-2 w-2 rounded-full bg-red-600" /> Dense Fog Forecast
+          </span>
         </span>
         <span className="tabular-nums font-medium text-slate-600">
           Progress: {Math.round(progress * 100)}%

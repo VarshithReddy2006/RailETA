@@ -5,11 +5,9 @@ import { AdminControlCenter } from './pages/AdminControlCenter';
 import { DashboardPage } from './pages/DashboardPage';
 import { SetupPage } from './pages/SetupPage';
 import type {
-  AdminFleetResponse,
   AlertSubscriptionRequest,
   JourneyPlanRequest,
   JourneyPlanResponse,
-  ScenarioInput,
 } from './types/api';
 
 function setUrlJourneyId(journeyId: string | null) {
@@ -36,7 +34,6 @@ export default function App() {
     initialAdmin ? 'admin' : 'passenger'
   );
   const [view, setView] = useState<'setup' | 'dashboard'>('setup');
-  const [activeScenario, setActiveScenario] = useState<ScenarioInput | undefined>(undefined);
 
   const [journeyData, setJourneyData] = useState<JourneyPlanResponse | null>(null);
   const [lastRequest, setLastRequest] = useState<JourneyPlanRequest | null>(null);
@@ -98,35 +95,6 @@ export default function App() {
     });
   }, [roleMode, adminAuthRevision]);
 
-  const handleBroadcastFromAdmin = async (
-    scenario: ScenarioInput,
-    _fleet?: AdminFleetResponse,
-    applyToPassenger = false
-  ): Promise<void> => {
-    if (!applyToPassenger) {
-      return;
-    }
-    setActiveScenario(scenario);
-    if (journeyData) {
-      try {
-        const updated = await apiClient.simulateJourney(journeyData.journey_id, {
-          preset_id: scenario.preset_id,
-          delay_minutes: scenario.initial_delay_minutes,
-          disruption_factor: scenario.disruption_factor,
-          simulate_stale: scenario.simulate_stale,
-        });
-        setJourneyData(updated);
-      } catch (err) {
-        const msg =
-          err instanceof Error
-            ? `Failed to apply broadcast to active passenger journey (${journeyData.journey_id}): ${err.message}`
-            : `Failed to apply broadcast to active passenger journey (${journeyData.journey_id}).`;
-        setErrorMessage(msg);
-        throw new Error(msg);
-      }
-    }
-  };
-
   const handleSubscribeAlert = async (payload: AlertSubscriptionRequest) => {
     if (!journeyData) {
       throw new Error('No active journey to subscribe.');
@@ -173,14 +141,12 @@ export default function App() {
             isAddTrainOpen={isAddTrainOpen}
             onCloseAddTrain={() => setIsAddTrainOpen(false)}
             onThreatCountChange={setThreatCount}
-            onBroadcastToApp={handleBroadcastFromAdmin}
             onAdminAuthChange={() => setAdminAuthRevision((n) => n + 1)}
             onExitAdmin={() => setRoleMode('passenger')}
             focusThreatenedSignal={focusThreatenedSignal}
           />
         ) : view === 'setup' ? (
           <SetupPage
-            activeScenario={activeScenario}
             onSubmit={handlePlanJourney}
             isLoading={isLoading}
             errorMessage={errorMessage}
