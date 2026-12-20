@@ -20,6 +20,7 @@ from .data_provider import (
     get_train_updates,
     normalize_update,
 )
+from .explanation import generate_explanation
 from .propagation import PropagationError, PropagationResult, propagate_route
 from .scenario_adapter import ScenarioApplication, ScenarioError, apply_scenario
 
@@ -41,6 +42,7 @@ __all__ = [
     "evaluate_and_format_alert",
     "evaluate_connection_risk",
     "format_alert_message",
+    "generate_explanation",
     "get_alternatives",
     "get_route_for_journey",
     "get_station_transfer_config",
