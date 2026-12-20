@@ -1,11 +1,11 @@
 """Admin Operations Control Center FastAPI routes.
 
 Security notes:
-- All /v1/admin/* routes fail closed unless APP_ENV is explicitly local/dev/test/mock
-  (and not running inside AWS Lambda) or ADMIN_API_KEY is configured.
-- The failed-auth lockout below is per-instance, in-memory, and best-effort across
-  warm workers; API Gateway RouteSettings in infra/template.yaml provide edge throttling
-  for /v1/admin/{proxy+}.
+- When ADMIN_API_KEY is configured, all /v1/admin/* routes enforce X-Admin-Key via
+  hmac.compare_digest plus a per-instance failed-attempt lockout.
+- When ADMIN_API_KEY is unset, admin routes stay open for demo deployments (can be locked
+  down immediately by setting ADMIN_API_KEY in AWS Lambda or local environment).
+- API Gateway RouteSettings in infra/template.yaml provide edge throttling for /v1/admin/{proxy+}.
 """
 
 from __future__ import annotations
@@ -39,7 +39,6 @@ from app.services.fleet_service import (
 
 logger = logging.getLogger("raileta.admin")
 
-_DEV_APP_ENVS = frozenset({"dev", "development", "local", "test", "mock"})
 _FAILED_AUTH_WINDOW_SECONDS = 60.0
 _MAX_FAILED_AUTH_ATTEMPTS = 5
 _FAILED_AUTH_DELAY_SECONDS = 0.05
@@ -52,14 +51,6 @@ def reset_admin_auth_rate_limit() -> None:
     """Clear per-IP failed authentication tracking (used in test isolation)."""
     with _FAILED_AUTH_LOCK:
         _FAILED_AUTH_ATTEMPTS.clear()
-
-
-def _is_non_dev_mode() -> bool:
-    """Fail closed unless APP_ENV explicitly opts into dev/local/test/mock outside Lambda."""
-    if os.environ.get("AWS_LAMBDA_FUNCTION_NAME", "").strip():
-        return True
-    app_env = os.environ.get("APP_ENV", "").strip().lower()
-    return app_env not in _DEV_APP_ENVS
 
 
 def _record_failed_attempt(client_ip: str, now: float) -> int:
@@ -91,13 +82,7 @@ def require_admin_key(
     provided_key = (x_admin_key or "").strip()
 
     if not expected_key:
-        if _is_non_dev_mode():
-            raise _http_error(
-                403,
-                "ADMIN_AUTH_DISABLED",
-                "ADMIN_API_KEY is not configured for this environment.",
-            )
-        auth_outcome = "dev_bypass"
+        auth_outcome = "no_key_configured"
     else:
         # Check the key FIRST so valid credentials are never blocked by prior IP failures.
         if provided_key and hmac.compare_digest(
