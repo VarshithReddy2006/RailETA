@@ -260,6 +260,10 @@ Resources:
         "POST /v1/helpline/requests":
           ThrottlingBurstLimit: 5
           ThrottlingRateLimit: 2
+        # Anonymous passenger check-ins re-anchor predictions; cap total write rate at the edge.
+        "POST /v1/trains/{train_id}/checkins":
+          ThrottlingBurstLimit: 10
+          ThrottlingRateLimit: 5
       AccessLogSettings:
         DestinationArn: !GetAtt HttpApiAccessLogGroup.Arn
         Format: '{"requestId":"$context.requestId","routeKey":"$context.routeKey","status":"$context.status","integrationLatency":"$context.integrationLatency"}'
@@ -299,6 +303,8 @@ Resources:
           HELPLINE_SNS_TOPIC_ARN: !Ref HelplineOperatorTopic
           ADMIN_API_KEY: !Ref AdminApiKey
           SARVAM_API_KEY: !Ref SarvamApiKey
+          # Per-stack salt for hashing check-in reporter IPs (UUID part of the stack ID).
+          CHECKIN_REPORTER_SALT: !Select [2, !Split ["/", !Ref "AWS::StackId"]]
       Events:
         RootAny:
           Type: HttpApi
@@ -334,6 +340,13 @@ Resources:
             ApiId: !Ref HttpApi
             Method: POST
             Path: /v1/helpline/requests
+            PayloadFormatVersion: "2.0"
+        TrainCheckinsPost:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Method: POST
+            Path: /v1/trains/{train_id}/checkins
             PayloadFormatVersion: "2.0"
         ProxyAny:
           Type: HttpApi

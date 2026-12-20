@@ -532,7 +532,7 @@ def test_checkin_single_report_cap_corroborated_median_and_rate_limit() -> None:
     repo.save_train_checkin(
         "12728",
         now_utc - timedelta(minutes=2),
-        {"train_id": "12728", "station_code": "BZA", "delay_minutes": 600, "observed_at": (now_utc - timedelta(minutes=2)).isoformat()},
+        {"train_id": "12728", "station_code": "BZA", "delay_minutes": 600, "observed_at": (now_utc - timedelta(minutes=2)).isoformat(), "reporter_id": "reporter-a"},
     )
     single_upd, single_warns = _resolve_crowdsourced_checkin(repo, "12728", retrieved_at=now_utc)
     assert single_upd is not None
@@ -544,12 +544,12 @@ def test_checkin_single_report_cap_corroborated_median_and_rate_limit() -> None:
     repo.save_train_checkin(
         "12728",
         now_utc - timedelta(minutes=1),
-        {"train_id": "12728", "station_code": "BZA", "delay_minutes": 24, "observed_at": (now_utc - timedelta(minutes=1)).isoformat()},
+        {"train_id": "12728", "station_code": "BZA", "delay_minutes": 24, "observed_at": (now_utc - timedelta(minutes=1)).isoformat(), "reporter_id": "reporter-b"},
     )
     repo.save_train_checkin(
         "12728",
         now_utc,
-        {"train_id": "12728", "station_code": "BZA", "delay_minutes": 28, "observed_at": now_utc.isoformat()},
+        {"train_id": "12728", "station_code": "BZA", "delay_minutes": 28, "observed_at": now_utc.isoformat(), "reporter_id": "reporter-c"},
     )
     multi_upd, multi_warns = _resolve_crowdsourced_checkin(repo, "12728", retrieved_at=now_utc)
     assert multi_upd is not None
@@ -576,3 +576,75 @@ def test_checkin_single_report_cap_corroborated_median_and_rate_limit() -> None:
         assert blocked.json()["error"]["code"] == "CHECKIN_RATE_LIMITED"
     finally:
         app.dependency_overrides.clear()
+
+
+def test_checkin_repeat_reports_from_one_reporter_do_not_corroborate() -> None:
+    from datetime import timedelta
+    from app.api.routes import _resolve_crowdsourced_checkin
+    from tests.test_b6_dynamodb_repo import FakeDynamoTable
+
+    repo = JourneyRepository(table=FakeDynamoTable("raileta-checkin-same-reporter"))
+    now_utc = datetime.now(timezone.utc)
+    for minutes_ago in (3, 2, 1):
+        ts = now_utc - timedelta(minutes=minutes_ago)
+        repo.save_train_checkin(
+            "12728",
+            ts,
+            {"train_id": "12728", "station_code": "BZA", "delay_minutes": 600, "observed_at": ts.isoformat(), "reporter_id": "same-caller"},
+        )
+
+    upd, warns = _resolve_crowdsourced_checkin(repo, "12728", retrieved_at=now_utc)
+    assert upd is not None
+    assert upd.delay_minutes == 120
+    assert "SINGLE_PASSENGER_UNCORROBORATED" in warns
+
+    # Legacy check-ins without reporter_id are also treated as a single unknown reporter.
+    legacy_repo = JourneyRepository(table=FakeDynamoTable("raileta-checkin-legacy"))
+    for minutes_ago in (2, 1):
+        ts = now_utc - timedelta(minutes=minutes_ago)
+        legacy_repo.save_train_checkin(
+            "12728",
+            ts,
+            {"train_id": "12728", "station_code": "BZA", "delay_minutes": 500, "observed_at": ts.isoformat()},
+        )
+    legacy_upd, legacy_warns = _resolve_crowdsourced_checkin(legacy_repo, "12728", retrieved_at=now_utc)
+    assert legacy_upd is not None
+    assert legacy_upd.delay_minutes == 120
+    assert "SINGLE_PASSENGER_UNCORROBORATED" in legacy_warns
+
+
+def test_checkin_http_same_ip_is_one_reporter_and_raw_ip_not_stored() -> None:
+    from app.api.routes import (
+        _resolve_crowdsourced_checkin,
+        get_journey_repository,
+        reporter_fingerprint,
+    )
+    from tests.test_b6_dynamodb_repo import FakeDynamoTable
+
+    repo = JourneyRepository(table=FakeDynamoTable("raileta-checkin-http-reporter"))
+    app.dependency_overrides[get_journey_repository] = lambda: repo
+    try:
+        client = TestClient(app)
+        for _ in range(3):
+            r = client.post(
+                "/v1/trains/12728/checkins",
+                json={"station_code": "BZA", "reported_delay_minutes": 600},
+                headers={"X-Forwarded-For": "198.51.100.7"},
+            )
+            assert r.status_code == 200
+    finally:
+        app.dependency_overrides.clear()
+
+    stored = repo.list_recent_train_checkins("12728", limit=10)
+    assert stored, "check-ins should be persisted"
+    fingerprints = {item.get("reporter_id") for item in stored}
+    assert len(fingerprints) == 1
+    fingerprint = fingerprints.pop()
+    assert fingerprint and len(fingerprint) == 16
+    assert "testclient" not in str(stored) and "198.51.100.7" not in str(stored)
+    assert fingerprint == reporter_fingerprint("testclient")
+
+    upd, warns = _resolve_crowdsourced_checkin(repo, "12728", retrieved_at=datetime.now(timezone.utc))
+    assert upd is not None
+    assert upd.delay_minutes == 120
+    assert "SINGLE_PASSENGER_UNCORROBORATED" in warns

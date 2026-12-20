@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from datetime import date, datetime, timezone
+import hashlib
+import hmac
 import logging
 import os
 import statistics
@@ -232,6 +234,20 @@ def _apply_crossing_weather_to_route(
 
 
 _SINGLE_REPORT_DELAY_CAP_MIN = 120
+_UNKNOWN_REPORTER = "unknown"
+_DEFAULT_REPORTER_SALT = "raileta-checkin-reporter-v1"
+
+
+def reporter_fingerprint(client_ip: str) -> str:
+    """Return a keyed, truncated hash of the caller IP so check-ins can be de-duplicated per reporter.
+
+    The raw IP is never stored. ``CHECKIN_REPORTER_SALT`` should be set in deployed environments
+    (the SAM template uses the stack ID) so stored fingerprints cannot be reversed by hashing
+    the IPv4 space.
+    """
+    salt = os.environ.get("CHECKIN_REPORTER_SALT", "").strip() or _DEFAULT_REPORTER_SALT
+    digest = hmac.new(salt.encode("utf-8"), client_ip.strip().encode("utf-8"), hashlib.sha256)
+    return digest.hexdigest()[:16]
 
 
 def _client_ip(request: Request) -> str:
@@ -299,19 +315,28 @@ def _resolve_crowdsourced_checkin(
     *,
     retrieved_at: datetime,
 ) -> tuple[CanonicalUpdate | None, list[str]]:
-    """Aggregate recent 90m check-ins: cap single uncorroborated reports at +120m, use median when corroborated."""
+    """Aggregate recent 90m check-ins by distinct reporter.
+
+    Only the newest report per reporter counts, so one caller posting repeatedly cannot
+    "corroborate" itself. A single reporter is capped at +120m; two or more distinct
+    reporters use the median of their latest reports. Check-ins stored without a
+    ``reporter_id`` (legacy records) are treated as one shared unknown reporter.
+    """
     if repo is None:
         return None, []
-    raw_items = repo.list_recent_train_checkins(train_id, limit=10)
-    valid = [
-        u
-        for item in raw_items
-        if (u := _checkin_to_live_update(train_id, item, retrieved_at=retrieved_at)) is not None
-    ]
+    raw_items = repo.list_recent_train_checkins(train_id, limit=25)
+    latest_by_reporter: dict[str, CanonicalUpdate] = {}
+    for item in raw_items:  # newest first
+        update = _checkin_to_live_update(train_id, item, retrieved_at=retrieved_at)
+        if update is None:
+            continue
+        reporter = str(item.get("reporter_id") or "").strip() or _UNKNOWN_REPORTER
+        latest_by_reporter.setdefault(reporter, update)
+    valid = list(latest_by_reporter.values())
     if not valid:
         return None, []
 
-    latest = valid[0]
+    latest = max(valid, key=lambda u: u.observed_at)
     if len(valid) == 1:
         capped_delay = min(latest.delay_minutes, _SINGLE_REPORT_DELAY_CAP_MIN)
         capped = latest.model_copy(
@@ -328,7 +353,9 @@ def _resolve_crowdsourced_checkin(
     consensus = latest.model_copy(
         update={
             "delay_minutes": median_delay,
-            "source_name": f"Passenger Station Check-ins ({len(valid)} reports median; crowdsourced)",
+            "source_name": (
+                f"Passenger Station Check-ins ({len(valid)} distinct reporters median; crowdsourced)"
+            ),
         }
     )
     return consensus, ["PASSENGER_REPORTED_ANCHOR"]

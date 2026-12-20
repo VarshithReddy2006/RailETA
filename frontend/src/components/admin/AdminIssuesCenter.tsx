@@ -433,8 +433,8 @@ export function AdminIssuesCenter({
             <Users className="h-4 w-4 text-indigo-700 shrink-0" />
             <span>
               <strong>CROWDSOURCED (UNVERIFIED):</strong> Recent passenger-submitted station check-ins
-              from the last 90 minutes (single uncorroborated report capped at +120 min; median used
-              across multiple reports). Click any train to inspect its map position and fog
+              from the last 90 minutes (a single reporter is capped at +120 min; median used across
+              distinct reporters). Click any train to inspect its map position and fog
               corridor.
             </span>
           </div>

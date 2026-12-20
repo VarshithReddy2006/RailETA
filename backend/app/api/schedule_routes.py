@@ -15,6 +15,7 @@ from app.api.routes import (
     _http_error,
     _resolve_crowdsourced_checkin,
     get_journey_repository,
+    reporter_fingerprint,
 )
 from app.db import JourneyRepository
 from app.schemas import (
@@ -635,6 +636,9 @@ def submit_train_checkin(
             "observed_at": observed_dt.isoformat(),
             "source_type": "CROWDSOURCED",
             "source_name": "Passenger Station Check-in (Crowdsourced / Unverified)",
+            # Keyed hash of the caller IP (raw IP never stored) so repeat reports from
+            # one caller collapse to a single reporter during corroboration.
+            "reporter_id": reporter_fingerprint(client_ip),
         },
     )
 
