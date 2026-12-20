@@ -1,0 +1,209 @@
+name: Deploy Production to AWS
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-prod-main
+  cancel-in-progress: false
+
+permissions:
+  id-token: write
+  contents: read
+
+env:
+  AWS_REGION: ap-southeast-2
+  AWS_ROLE_ARN: arn:aws:iam::729608198066:role/raileta-github-deploy
+  SAM_STACK_NAME: raileta
+  SAM_S3_BUCKET: aws-sam-cli-managed-default-samclisourcebucket-sjjbsygbqsw9
+  FIXTURES_BUCKET: raileta-fixtures-729608198066-ap-southeast-2
+  AMPLIFY_APP_ID: d2ltip3dgfto05
+  AMPLIFY_BRANCH: main
+  ALLOWED_ORIGIN: https://main.d2ltip3dgfto05.amplifyapp.com
+  API_BASE_URL: https://3l38hqdeqk.execute-api.ap-southeast-2.amazonaws.com
+
+jobs:
+  deploy-prod:
+    name: Test, Build, and Deploy to AWS
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: |
+            backend/requirements.txt
+            backend/requirements-dev.txt
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Set up AWS SAM CLI
+        uses: aws-actions/setup-sam@v2
+        with:
+          use-installer: true
+
+      - name: Run backend tests
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r backend/requirements.txt -r backend/requirements-dev.txt
+          pytest backend/tests -q
+
+      - name: Typecheck and build frontend
+        working-directory: frontend
+        env:
+          VITE_USE_MOCK: "false"
+          VITE_API_BASE_URL: ${{ env.API_BASE_URL }}
+        run: |
+          npm ci
+          npx tsc --noEmit
+          npm run build
+
+      - name: Validate SAM template
+        working-directory: infra
+        run: sam validate --lint
+
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ env.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Sync S3 fixtures
+        run: |
+          aws s3 sync backend/app/data/fixtures "s3://${FIXTURES_BUCKET}/fixtures" \
+            --exclude ".gitkeep" \
+            --region "${AWS_REGION}"
+
+      - name: Build and deploy SAM backend
+        working-directory: infra
+        env:
+          SARVAM_API_KEY_SECRET: ${{ secrets.SARVAM_API_KEY }}
+          ADMIN_API_KEY_SECRET: ${{ secrets.ADMIN_API_KEY }}
+        run: |
+          set +x
+          sam build --template-file template.yaml
+
+          SARVAM_KEY="${SARVAM_API_KEY_SECRET:-}"
+          if [ -z "$SARVAM_KEY" ]; then
+            SARVAM_KEY=$(aws ssm get-parameter \
+              --name "/raileta/prod/sarvam-api-key" \
+              --with-decryption \
+              --query "Parameter.Value" \
+              --output text \
+              --region "${AWS_REGION}" 2>/dev/null || true)
+          fi
+          if [ -n "$SARVAM_KEY" ]; then
+            echo "::add-mask::$SARVAM_KEY"
+          fi
+
+          ADMIN_KEY="${ADMIN_API_KEY_SECRET:-}"
+          if [ -z "$ADMIN_KEY" ]; then
+            ADMIN_KEY=$(aws ssm get-parameter \
+              --name "/raileta/prod/admin-api-key" \
+              --with-decryption \
+              --query "Parameter.Value" \
+              --output text \
+              --region "${AWS_REGION}" 2>/dev/null || true)
+          fi
+          if [ -n "$ADMIN_KEY" ]; then
+            echo "::add-mask::$ADMIN_KEY"
+          fi
+
+          overrides=("AllowedOrigin=${ALLOWED_ORIGIN}")
+          if [ -n "$SARVAM_KEY" ]; then
+            overrides+=("SarvamApiKey=${SARVAM_KEY}")
+          fi
+          if [ -n "$ADMIN_KEY" ]; then
+            overrides+=("AdminApiKey=${ADMIN_KEY}")
+          fi
+
+          sam deploy \
+            --template-file .aws-sam/build/template.yaml \
+            --stack-name "${SAM_STACK_NAME}" \
+            --region "${AWS_REGION}" \
+            --s3-bucket "${SAM_S3_BUCKET}" \
+            --s3-prefix raileta \
+            --capabilities CAPABILITY_IAM \
+            --no-confirm-changeset \
+            --no-fail-on-empty-changeset \
+            --parameter-overrides "${overrides[@]}"
+
+      - name: Deploy frontend to AWS Amplify Hosting
+        run: |
+          set -euo pipefail
+          zip_path="/tmp/raileta-frontend-dist.zip"
+          rm -f "$zip_path"
+          shopt -s dotglob nullglob
+          (cd frontend/dist && zip -qr "$zip_path" *)
+
+          dep_json=$(aws amplify create-deployment \
+            --app-id "${AMPLIFY_APP_ID}" \
+            --branch-name "${AMPLIFY_BRANCH}" \
+            --region "${AWS_REGION}" \
+            --output json)
+
+          job_id=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["jobId"])' <<< "$dep_json")
+          upload_url=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["zipUploadUrl"])' <<< "$dep_json")
+
+          curl -fsS -X PUT -T "$zip_path" -H "Content-Type: application/zip" "$upload_url" >/dev/null
+          rm -f "$zip_path"
+
+          aws amplify start-deployment \
+            --app-id "${AMPLIFY_APP_ID}" \
+            --branch-name "${AMPLIFY_BRANCH}" \
+            --job-id "$job_id" \
+            --region "${AWS_REGION}" \
+            --output json >/dev/null
+
+          deadline=$(( $(date +%s) + 300 ))
+          while [ "$(date +%s)" -lt "$deadline" ]; do
+            status=$(aws amplify get-job \
+              --app-id "${AMPLIFY_APP_ID}" \
+              --branch-name "${AMPLIFY_BRANCH}" \
+              --job-id "$job_id" \
+              --region "${AWS_REGION}" \
+              --query "job.summary.status" \
+              --output text)
+            echo "Amplify job ${job_id}: ${status}"
+            if [ "$status" = "SUCCEED" ]; then
+              break
+            fi
+            if [ "$status" = "FAILED" ] || [ "$status" = "CANCELLED" ]; then
+              echo "Amplify deployment failed with status ${status}" >&2
+              exit 1
+            fi
+            sleep 5
+          done
+
+          if [ "${status:-}" != "SUCCEED" ]; then
+            echo "Amplify deployment timed out." >&2
+            exit 1
+          fi
+
+      - name: Verify live production endpoints
+        run: |
+          set -euo pipefail
+          curl -fsS "${API_BASE_URL}/health"
+          echo ""
+          curl -fsS "${API_BASE_URL}/v1/helpline/directory?train_id=12728" >/dev/null
+          html=$(curl -fsS "${ALLOWED_ORIGIN}")
+          grep -q "RailETA" <<< "$html"
+          asset_path=$(python3 -c 'import re,sys; m=re.search(r"(?:src|href)=\"(/assets/[^\"]+)\"", sys.stdin.read()); print(m.group(1) if m else "")' <<< "$html")
+          if [ -n "$asset_path" ]; then
+            curl -fsS "${ALLOWED_ORIGIN}${asset_path}" >/dev/null
+          fi
+          echo "Production backend and frontend verified."
