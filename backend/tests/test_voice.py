@@ -610,3 +610,27 @@ def test_voice_ask_text_offline_fallback_works_without_sarvam_key(client, monkey
     assert hi_body["language_code"] == "hi-IN"
     assert hi_body["intent"] == "train_delay"
     assert "12302" in hi_body["answer_text"]
+
+
+def test_phrase_answer_rejects_hallucinated_numbers_and_raw_enums():
+    facts = {
+        "kind": "train_status",
+        "train": "12302",
+        "last_station": "CNB",
+        "delay_minutes": 35,
+        "simulated": False,
+        "data_source": "HISTORICAL",
+    }
+    hallucinated = FakeSarvam(
+        phrased="Train 12302 is delayed 35 minutes at CNB. Expected buffer 0 minutes, worst case 14 minutes short."
+    )
+    out = phrase_answer(hallucinated, facts, "hi-IN")
+    assert "14" not in out and "बफर" not in out
+    assert "12302" in out and "35" in out
+
+    enum_leak = FakeSarvam(
+        phrased="Train 12302 is delayed 35 minutes at CNB. Data source is HISTORICAL."
+    )
+    out2 = phrase_answer(enum_leak, facts, "en-IN")
+    assert "HISTORICAL" not in out2
+    assert "12302" in out2 and "35" in out2

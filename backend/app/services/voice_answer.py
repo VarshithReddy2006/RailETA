@@ -356,15 +356,28 @@ def template_answer(facts: dict[str, Any], language_code: str | None) -> str:
 _PHRASE_SYSTEM = (
     "You are a railway assistant speaking aloud. Using ONLY the JSON facts, answer the passenger in "
     "{language}, in at most 50 words, in plain spoken sentences. Write every number as ASCII digits. "
-    "Never add facts, stations, or advice that are not in the JSON. Never say 'percentile', 'p50', 'p90', "
-    "or 'minus' — for negative buffer values, say 'short by X minutes' (for example, expected buffer short "
-    "by 22 minutes, worst case 34 minutes short). If simulated is true, say briefly that the data is simulated. "
+    "Never add numbers, facts, stations, buffer times, or advice that are not in the JSON. "
+    "Never say 'percentile', 'p50', 'p90', 'HISTORICAL', 'HIGH_RISK', 'AT_RISK', or 'minus' — "
+    "for negative buffer values in connection_risk, say 'short by' and the positive minutes. "
+    "Only mention that data is simulated if 'simulated' is true in the JSON. "
     "Output the answer text only."
 )
 
 
 def _phrase_system_for_kind(kind: str, language: str) -> str:
     base = _PHRASE_SYSTEM.format(language=language)
+    if kind == "train_status":
+        return (
+            base
+            + " Only state the train number, route/station, and delay minutes present in the JSON. "
+            "Do NOT mention connection buffers or worst-case scenarios."
+        )
+    if kind == "alternatives":
+        return (
+            base
+            + " List the alternative train options from 'options' with their departure times. "
+            "Do NOT confuse 'current_train' with the alternative trains."
+        )
     if kind == "catch_up":
         return (
             base
@@ -385,9 +398,61 @@ def _phrase_system_for_kind(kind: str, language: str) -> str:
     return base
 
 
+def _collect_allowed_numbers(obj: Any, out: set[str]) -> None:
+    if isinstance(obj, bool):
+        return
+    if isinstance(obj, int):
+        out.add(str(abs(obj)))
+        return
+    if isinstance(obj, float):
+        text = f"{abs(obj):g}"
+        for part in re.findall(r"\d+", text):
+            out.add(part)
+        return
+    if isinstance(obj, str):
+        for part in re.findall(r"\d+", to_ascii_digits(obj)):
+            out.add(part)
+        return
+    if isinstance(obj, dict):
+        for v in obj.values():
+            _collect_allowed_numbers(v, out)
+    elif isinstance(obj, (list, tuple)):
+        for item in obj:
+            _collect_allowed_numbers(item, out)
+
+
 def _numbers_present(answer: str, numbers: list[str]) -> bool:
     ascii_answer = to_ascii_digits(answer)
     return all(re.search(rf"(?<!\d){re.escape(n)}(?!\d)", ascii_answer) for n in numbers)
+
+
+def _no_hallucinated_numbers(answer: str, facts: dict[str, Any]) -> bool:
+    allowed: set[str] = set()
+    _collect_allowed_numbers(facts, allowed)
+    found = re.findall(r"\d+", to_ascii_digits(answer))
+    return all(tok in allowed or tok.lstrip("0") in allowed for tok in found)
+
+
+_RAW_ENUM_LEAK_RE = re.compile(r"\b(?:HISTORICAL|HIGH_RISK|AT_RISK|SIMULATED)\b")
+_BUFFER_WORD_RE = re.compile(
+    r"(?:buffer|बफर|ബഫർ|ਬਫਰ|બફર|ಬಫರ್|ବଫର|బఫర్|பஃபர்)", re.IGNORECASE
+)
+
+
+def _sanitize_facts_for_llm(facts: dict[str, Any]) -> dict[str, Any]:
+    clean = dict(facts)
+    clean.pop("data_source", None)
+    if clean.get("kind") == "connection_risk":
+        risk_labels = {
+            "SAFE": "safe",
+            "AT_RISK": "at risk",
+            "HIGH_RISK": "high risk (likely missed)",
+            "DEPARTED": "already departed",
+        }
+        raw_risk = str(clean.get("risk") or "")
+        if raw_risk in risk_labels:
+            clean["risk"] = risk_labels[raw_risk]
+    return clean
 
 
 def phrase_answer_for_voice(
@@ -395,24 +460,47 @@ def phrase_answer_for_voice(
 ) -> tuple[str, str]:
     """Phrase facts in ``language_code`` and return ``(answer_text, tts_language_code)``.
 
-    Falls back to a deterministic Hindi/English template if the LLM fails or drops numbers;
+    Falls back to a deterministic Hindi/English template if the LLM fails or drops/invents numbers;
     when that fallback produces English for another regional language, ``tts_language_code``
     is ``"en-IN"`` so TTS speaks English clearly.
     """
     fallback = template_answer(facts, language_code)
     fallback_tts_lang = "hi-IN" if language_code == "hi-IN" else "en-IN"
-    if facts["kind"] in ("unknown", "need_journey", "ask_missed_station", "unknown_missed_station", "missed_final_stop"):
+    if facts["kind"] in (
+        "unknown",
+        "need_journey",
+        "train_not_found",
+        "ask_missed_station",
+        "unknown_missed_station",
+        "missed_final_stop",
+    ):
         return fallback, fallback_tts_lang
     language = LANGUAGE_NAMES.get(language_code or "", "English")
+    llm_facts = _sanitize_facts_for_llm(facts)
     try:
         text = client.chat(
             _phrase_system_for_kind(facts["kind"], language),
-            json.dumps(facts, ensure_ascii=False),
+            json.dumps(llm_facts, ensure_ascii=False),
             max_tokens=160,
         )
     except SarvamError:
         return fallback, fallback_tts_lang
-    if not text or len(text) > 600 or not _numbers_present(text, required_numbers(facts)):
+    check_extra_nums = facts["kind"] in (
+        "train_status",
+        "no_live_updates",
+        "connection_risk",
+        "alternatives",
+        "catch_up",
+        "no_catchup",
+    )
+    if (
+        not text
+        or len(text) > 600
+        or not _numbers_present(text, required_numbers(facts))
+        or (check_extra_nums and not _no_hallucinated_numbers(text, facts))
+        or _RAW_ENUM_LEAK_RE.search(text)
+        or (facts["kind"] != "connection_risk" and _BUFFER_WORD_RE.search(text))
+    ):
         logger.info("phrased answer rejected; using template kind=%s", facts["kind"])
         return fallback, fallback_tts_lang
     return text, (language_code or "en-IN")
