@@ -70,8 +70,8 @@ export function DetailsDrawer({ data }: DetailsDrawerProps) {
               </h3>
               <div className="overflow-x-auto max-h-72 overflow-y-auto pr-1">
                 <table className="w-full text-left text-xs">
-                  <thead>
-                    <tr className="border-b border-slate-200 text-slate-500">
+                  <thead className="sticky top-0 bg-white z-10 shadow-[0_1px_0_0_rgba(226,232,240,1)]">
+                    <tr className="text-slate-500">
                       <th className="py-1.5 pr-2 font-semibold">Station</th>
                       <th className="py-1.5 px-2 font-semibold">Crossing IST</th>
                       <th className="py-1.5 px-2 font-semibold">Visibility / RH</th>
@@ -81,29 +81,37 @@ export function DetailsDrawer({ data }: DetailsDrawerProps) {
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100 tabular-nums">
-                    {data.sections.map((st) => (
-                      <tr key={st.station_code}>
-                        <td className="py-1.5 pr-2 font-semibold text-slate-900">
-                          {st.station_code}
-                        </td>
-                        <td className="py-1.5 px-2 text-slate-600">
-                          {st.crossing_time_ist ? `${st.crossing_time_ist} IST` : '—'}
-                        </td>
-                        <td className="py-1.5 px-2 text-slate-600">
-                          {st.visibility_km != null ? `${st.visibility_km.toFixed(1)} km` : '—'}
-                          {st.humidity_pct != null ? ` · ${st.humidity_pct}%` : ''}
-                        </td>
-                        <td className="py-1.5 px-2 text-slate-500">
-                          {formatLocalTime(st.scheduled_arrival)}
-                        </td>
-                        <td className="py-1.5 px-2 font-semibold text-slate-900">
-                          {formatLocalTime(st.predicted_p50)}
-                        </td>
-                        <td className="py-1.5 pl-2 text-right text-slate-700">
-                          {formatSignedMinutes(st.delay_minutes_p50)}
-                        </td>
-                      </tr>
-                    ))}
+                    {data.sections.map((st) => {
+                      const rowBg =
+                        st.fog_level === 'DENSE_FOG'
+                          ? 'bg-red-50/60'
+                          : st.fog_level === 'MIST_RISK'
+                            ? 'bg-amber-50/50'
+                            : '';
+                      return (
+                        <tr key={st.station_code} className={rowBg}>
+                          <td className="py-1.5 pr-2 font-semibold text-slate-900">
+                            {st.station_code}
+                          </td>
+                          <td className="py-1.5 px-2 text-slate-600">
+                            {st.crossing_time_ist ? `${st.crossing_time_ist} IST` : '—'}
+                          </td>
+                          <td className="py-1.5 px-2 text-slate-600">
+                            {st.visibility_km != null ? `${st.visibility_km.toFixed(1)} km` : '—'}
+                            {st.humidity_pct != null ? ` · ${st.humidity_pct}%` : ''}
+                          </td>
+                          <td className="py-1.5 px-2 text-slate-500">
+                            {formatLocalTime(st.scheduled_arrival)}
+                          </td>
+                          <td className="py-1.5 px-2 font-semibold text-slate-900">
+                            {formatLocalTime(st.predicted_p50)}
+                          </td>
+                          <td className="py-1.5 pl-2 text-right text-slate-700">
+                            {formatSignedMinutes(st.delay_minutes_p50)}
+                          </td>
+                        </tr>
+                      );
+                    })}
                   </tbody>
                 </table>
               </div>

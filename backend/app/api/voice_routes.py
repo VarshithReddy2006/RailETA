@@ -16,11 +16,11 @@ from app.api.routes import (
 )
 from app.db import JourneyRepository
 from app.schemas import JourneyPlanResponse, TrainUpdatesResponse
-from app.schemas.voice import VoiceQueryResponse
+from app.schemas.voice import VoiceQueryResponse, VoiceTextQueryRequest
 from app.services.data_provider import DataProviderError
 from app.services.sarvam_client import TTS_LANGUAGES, SarvamClient, SarvamError, get_sarvam_client
 from app.services.voice_answer import build_facts, phrase_answer_for_voice, template_answer
-from app.services.voice_intent import extract_intent, resolve_station_in_journey
+from app.services.voice_intent import extract_intent, extract_intent_offline, resolve_station_in_journey
 
 logger = logging.getLogger("raileta.voice")
 
@@ -57,6 +57,118 @@ def _keyterms(journey: JourneyPlanResponse | None) -> list[str]:
     terms = [journey.train_id]
     terms += [s.station_name for s in journey.sections]
     return list(dict.fromkeys(terms))[:_STT_KEYTERM_LIMIT]
+
+
+def _resolve_transcript_response(
+    *,
+    transcript: str,
+    lang: str,
+    pending_intent: Literal["catch_up"] | None,
+    journey: JourneyPlanResponse | None,
+    sarvam: SarvamClient | None,
+    warnings: list[str],
+) -> VoiceQueryResponse:
+    train_id: str | None = None
+    if not transcript.strip():
+        intent = "unknown"
+        facts = {"kind": "unknown"}
+        answer = template_answer(facts, lang)
+        tts_lang = "hi-IN" if lang == "hi-IN" else "en-IN"
+    else:
+        parsed = (
+            extract_intent(sarvam, transcript, pending_intent=pending_intent, journey=journey)
+            if sarvam is not None
+            else extract_intent_offline(transcript, pending_intent=pending_intent, journey=journey)
+        )
+        intent = parsed.intent
+        is_status = intent in ("train_status", "train_delay")
+        if is_status:
+            train_id = (
+                None
+                if parsed.unresolved_name
+                else (parsed.train_number or (journey.train_id if journey else None))
+            )
+        elif intent in ("connection_risk", "alternatives", "catch_up") and journey is not None:
+            train_id = journey.train_id
+        updates: TrainUpdatesResponse | None = None
+        if is_status and train_id:
+            try:
+                updates = _load_updates_for_route(train_id)
+            except DataProviderError:
+                updates = None
+        missed_station_code: str | None = None
+        missed_station_spoken: str | None = None
+        if intent == "catch_up" and journey is not None and parsed.station_name:
+            missed_station_spoken = parsed.station_name
+            missed_station_code = resolve_station_in_journey(parsed.station_name, journey)
+        facts = build_facts(
+            intent,
+            journey=journey,
+            updates=updates,
+            train_id=train_id,
+            missed_station_code=missed_station_code,
+            missed_station_spoken=missed_station_spoken,
+        )
+        if sarvam is not None:
+            answer, tts_lang = phrase_answer_for_voice(sarvam, facts, lang)
+        else:
+            answer = template_answer(facts, lang)
+            tts_lang = "hi-IN" if lang == "hi-IN" else "en-IN"
+
+    audio_b64: str | None = None
+    audio_mime: str | None = None
+    if sarvam is not None:
+        if lang in TTS_LANGUAGES:
+            try:
+                audio_b64 = base64.b64encode(sarvam.synthesize(answer, tts_lang)).decode("ascii")
+                audio_mime = "audio/wav"
+            except SarvamError:
+                warnings.append("TTS_UNAVAILABLE")
+        else:
+            warnings.append("NO_VOICE_FOR_LANGUAGE")
+
+    return VoiceQueryResponse(
+        transcript=transcript,
+        language_code=lang,
+        intent=intent,
+        answer_text=answer,
+        audio_base64=audio_b64,
+        audio_mime_type=audio_mime,
+        journey_id=journey.journey_id if journey else None,
+        train_id=train_id,
+        data_source=facts.get("data_source"),
+        awaiting=(
+            "missed_station"
+            if facts["kind"] in ("ask_missed_station", "unknown_missed_station")
+            else None
+        ),
+        warnings=warnings,
+    )
+
+
+@voice_router.post("/v1/voice/ask-text", response_model=VoiceQueryResponse)
+def voice_ask_text(
+    body: VoiceTextQueryRequest,
+    sarvam: SarvamClient | None = Depends(get_sarvam_client),
+    repo: JourneyRepository = Depends(get_journey_repository),
+) -> VoiceQueryResponse:
+    """Text fallback for Voice Assistant chips & environments without mic/speech API key."""
+    journey: JourneyPlanResponse | None = get_journey(body.journey_id, repo) if body.journey_id else None
+    text = body.text.strip()
+    if body.language == "unknown":
+        # Detect Devanagari script for Hindi fallback when language is Auto-detect
+        lang = "hi-IN" if any("\u0900" <= ch <= "\u097f" for ch in text) else "en-IN"
+    else:
+        lang = body.language
+    warnings = [] if sarvam is not None else ["TEXT_FALLBACK_NO_SPEECH_KEY"]
+    return _resolve_transcript_response(
+        transcript=text,
+        lang=lang,
+        pending_intent=body.pending_intent,
+        journey=journey,
+        sarvam=sarvam,
+        warnings=warnings,
+    )
 
 
 @voice_router.post("/v1/voice/query", response_model=VoiceQueryResponse)
@@ -99,78 +211,19 @@ def voice_query(
         raise _http_error(502, "VOICE_UPSTREAM_ERROR", "Speech service is unavailable. Try again.") from exc
 
     lang = (heard.language_code or "en-IN") if language == "unknown" else language
-    train_id: str | None = None
-
-    if not heard.transcript:
-        intent = "unknown"
-        facts = {"kind": "unknown"}
-        answer = template_answer(facts, lang)
-        tts_lang = "hi-IN" if lang == "hi-IN" else "en-IN"
-    else:
-        parsed = extract_intent(
-            sarvam,
-            heard.transcript,
-            pending_intent=pending_intent,
-            journey=journey,
-        )
-        intent = parsed.intent
-        is_status = intent in ("train_status", "train_delay")
-        if is_status:
-            # A spoken train number or name wins over the journey's train. An unrecognised name must
-            # not silently fall back to the journey's train.
-            train_id = None if parsed.unresolved_name else (parsed.train_number or (journey.train_id if journey else None))
-        elif intent in ("connection_risk", "alternatives", "catch_up") and journey is not None:
-            train_id = journey.train_id
-        updates: TrainUpdatesResponse | None = None
-        if is_status and train_id:
-            try:
-                updates = _load_updates_for_route(train_id)
-            except DataProviderError:
-                updates = None
-        missed_station_code: str | None = None
-        missed_station_spoken: str | None = None
-        if intent == "catch_up" and journey is not None and parsed.station_name:
-            missed_station_spoken = parsed.station_name
-            missed_station_code = resolve_station_in_journey(parsed.station_name, journey)
-        facts = build_facts(
-            intent,
-            journey=journey,
-            updates=updates,
-            train_id=train_id,
-            missed_station_code=missed_station_code,
-            missed_station_spoken=missed_station_spoken,
-        )
-        answer, tts_lang = phrase_answer_for_voice(sarvam, facts, lang)
-
-    audio_b64: str | None = None
-    audio_mime: str | None = None
-    if lang in TTS_LANGUAGES:
-        try:
-            audio_b64 = base64.b64encode(sarvam.synthesize(answer, tts_lang)).decode("ascii")
-            audio_mime = "audio/wav"
-        except SarvamError:
-            warnings.append("TTS_UNAVAILABLE")
-    else:
-        warnings.append("NO_VOICE_FOR_LANGUAGE")
-
-    logger.info(
-        "voice_query intent=%s lang=%s kind=%s audio=%s ms=%d",
-        intent, lang, facts["kind"], audio_b64 is not None, (time.perf_counter() - started) * 1000,
-    )
-    return VoiceQueryResponse(
+    resp = _resolve_transcript_response(
         transcript=heard.transcript,
-        language_code=lang,
-        intent=intent,
-        answer_text=answer,
-        audio_base64=audio_b64,
-        audio_mime_type=audio_mime,
-        journey_id=journey.journey_id if journey else None,
-        train_id=train_id,
-        data_source=facts.get("data_source"),
-        awaiting=(
-            "missed_station"
-            if facts["kind"] in ("ask_missed_station", "unknown_missed_station")
-            else None
-        ),
+        lang=lang,
+        pending_intent=pending_intent,
+        journey=journey,
+        sarvam=sarvam,
         warnings=warnings,
     )
+    logger.info(
+        "voice_query intent=%s lang=%s audio=%s ms=%d",
+        resp.intent,
+        lang,
+        resp.audio_base64 is not None,
+        (time.perf_counter() - started) * 1000,
+    )
+    return resp

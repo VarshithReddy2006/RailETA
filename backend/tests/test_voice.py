@@ -585,3 +585,28 @@ def test_no_catchup_phrasing_requires_alternative_train_id():
     fake = FakeSarvam(phrased="None of the stops are reachable, take another train.")
     out = phrase_answer(fake, facts, "en-IN")
     assert "12740" in out and "tomorrow" in out.lower()
+
+
+def test_voice_ask_text_offline_fallback_works_without_sarvam_key(client, monkeypatch):
+    monkeypatch.delenv("SARVAM_API_KEY", raising=False)
+    app.dependency_overrides[get_sarvam_client] = lambda: None
+    res = client.post(
+        "/v1/voice/ask-text",
+        json={"text": "Where is train 12302?", "language": "unknown"},
+    )
+    assert res.status_code == 200
+    body = res.json()
+    assert body["intent"] == "train_status"
+    assert body["train_id"] == "12302"
+    assert "12302" in body["answer_text"]
+    assert "TEXT_FALLBACK_NO_SPEECH_KEY" in body["warnings"]
+
+    hi_res = client.post(
+        "/v1/voice/ask-text",
+        json={"text": "ट्रेन 12302 कितनी लेट है?", "language": "unknown"},
+    )
+    assert hi_res.status_code == 200
+    hi_body = hi_res.json()
+    assert hi_body["language_code"] == "hi-IN"
+    assert hi_body["intent"] == "train_delay"
+    assert "12302" in hi_body["answer_text"]

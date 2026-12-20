@@ -146,6 +146,60 @@ def _strip_json_fences(raw: str) -> str:
     return text
 
 
+def extract_intent_offline(
+    transcript: str,
+    *,
+    pending_intent: str | None = None,
+    journey: JourneyPlanResponse | None = None,
+) -> ParsedIntent:
+    """Deterministic keyword/regex intent parser used when Sarvam LLM is unavailable."""
+    clean = transcript.strip()
+    lower = clean.lower()
+    fallback_number = find_train_number(clean)
+
+    if pending_intent == "catch_up" and journey is not None:
+        matched = resolve_station_in_journey(clean, journey)
+        if matched is not None:
+            return ParsedIntent(intent="catch_up", station_name=matched)
+
+    if any(
+        kw in lower
+        for kw in ("catch up", "catchup", "missed my train", "missed train", "board later", "pakdu", "पकड़", "छूट")
+    ):
+        station = None
+        if journey is not None:
+            for sec in journey.sections:
+                if sec.station_code.lower() in lower or sec.station_name.lower().split()[0] in lower:
+                    station = sec.station_code
+                    break
+        return ParsedIntent(intent="catch_up", train_number=fallback_number, station_name=station)
+
+    if any(
+        kw in lower
+        for kw in ("alternative", "other train", "another train", "later train", "backup", "विकल्प", "दूसरी ट्रेन", "ரயில்")
+    ):
+        return ParsedIntent(intent="alternatives", train_number=fallback_number)
+
+    if any(
+        kw in lower
+        for kw in ("connection", "connecting", "transfer", "miss my", "కనెక్షన్")
+    ):
+        return ParsedIntent(intent="connection_risk", train_number=fallback_number)
+
+    if any(kw in lower for kw in ("late", "delay", "eta", "arrive", "arrival", "लेट", "देर")):
+        return ParsedIntent(intent="train_delay", train_number=fallback_number)
+
+    if any(kw in lower for kw in ("where", "status", "location", "running", "कहाँ", "स्थित")) or fallback_number:
+        return ParsedIntent(intent="train_status", train_number=fallback_number)
+
+    # Try matching known train name words
+    matched_name_id = resolve_train_name(clean)
+    if matched_name_id is not None:
+        return ParsedIntent(intent="train_status", train_number=matched_name_id)
+
+    return ParsedIntent(intent="unknown", train_number=fallback_number)
+
+
 def extract_intent(
     client: SarvamClient,
     transcript: str,

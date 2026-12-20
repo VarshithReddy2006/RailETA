@@ -15,6 +15,15 @@ VoiceIntentName = Literal[
 ]
 
 
+class VoiceTextQueryRequest(FrozenSchemaModel):
+    """Text-based fallback query for environments without mic or speech key."""
+
+    text: str = Field(..., min_length=1, max_length=500)
+    language: str = Field(default="unknown", pattern=r"^(unknown|[a-z]{2,3}-IN)$")
+    journey_id: str | None = Field(default=None, pattern=r"^[A-Za-z0-9_-]{1,64}$")
+    pending_intent: Literal["catch_up"] | None = None
+
+
 class VoiceQueryResponse(FrozenSchemaModel):
     """Result of one spoken query: what was heard, the answer, and optional speech audio."""
 

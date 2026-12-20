@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
-import { AlertCircle, ArrowLeft, Loader2, Mic, Square, Volume2 } from 'lucide-react';
+import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
+import { AlertCircle, ArrowLeft, Loader2, Mic, Send, Square, Volume2 } from 'lucide-react';
 import { apiClient } from '../api/client';
 import { isRecordingSupported, useVoiceRecorder } from '../hooks/useVoiceRecorder';
 import type { VoiceIntent, VoiceQueryResponse } from '../types/api';
@@ -46,6 +46,7 @@ const WARNING_TEXT: Record<string, string> = {
   NO_VOICE_FOR_LANGUAGE: 'Spoken replies are not available in this language yet. Showing text only.',
   TTS_UNAVAILABLE: 'The voice reply could not be generated. Showing text only.',
   MOCK_MODE: 'Demo mode: this is a sample answer, not your recording.',
+  TEXT_FALLBACK_NO_SPEECH_KEY: 'Text assistant mode (speech service not configured for audio playback).',
 };
 
 type Phase = 'idle' | 'listening' | 'thinking' | 'speaking';
@@ -74,6 +75,7 @@ export function VoicePage({ journeyId, onBackToTrip }: VoicePageProps) {
   const [phase, setPhase] = useState<Phase>('idle');
   const [turns, setTurns] = useState<Turn[]>([]);
   const [awaiting, setAwaiting] = useState<'missed_station' | null>(null);
+  const [textInput, setTextInput] = useState('');
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const mountedRef = useRef(true);
   const nextId = useRef(1);
@@ -143,6 +145,41 @@ export function VoicePage({ journeyId, onBackToTrip }: VoicePageProps) {
       audioRef.current?.pause();
       void start();
     }
+  };
+
+  const handleTextSubmit = useCallback(async (queryText: string) => {
+    const clean = queryText.trim();
+    if (!clean || busy) return;
+    const id = nextId.current++;
+    setPhase('thinking');
+    setTextInput('');
+    try {
+      const response = await apiClient.voiceTextQuery(clean, {
+        language: languageRef.current,
+        journeyId: journeyRef.current,
+        pendingIntent: awaitingRef.current === 'missed_station' ? 'catch_up' : null,
+      });
+      if (!mountedRef.current) return;
+      setAwaiting(response.awaiting ?? null);
+      setTurns((t) => [...t, { id, response }]);
+      if (response.audio_base64) {
+        setPhase('speaking');
+        await playAudio(response, audioRef);
+      }
+    } catch (err) {
+      if (!mountedRef.current) return;
+      setAwaiting(null);
+      const message =
+        err instanceof Error ? err.message : 'Something went wrong. Please try again.';
+      setTurns((t) => [...t, { id, error: message }]);
+    } finally {
+      if (mountedRef.current) setPhase('idle');
+    }
+  }, []);
+
+  const handleFormSubmit = (e: FormEvent) => {
+    e.preventDefault();
+    void handleTextSubmit(textInput);
   };
 
   const status =
@@ -239,16 +276,46 @@ export function VoicePage({ journeyId, onBackToTrip }: VoicePageProps) {
         )}
       </div>
 
+      <form onSubmit={handleFormSubmit} className="flex items-center gap-2">
+        <input
+          type="text"
+          value={textInput}
+          onChange={(e) => setTextInput(e.target.value)}
+          disabled={busy || isRecording}
+          placeholder={
+            awaiting === 'missed_station'
+              ? 'Type the station you missed (e.g. Kazipet)...'
+              : 'Or type a question (e.g. Where is train 12302?)...'
+          }
+          aria-label="Type a question for the train assistant"
+          className="flex-1 rounded-xl border border-slate-300 bg-white px-3.5 py-2.5 text-sm focus:outline-none focus:ring-2 focus:ring-slate-900/15"
+        />
+        <button
+          type="submit"
+          disabled={busy || isRecording || !textInput.trim()}
+          className="px-4 py-2.5 rounded-xl bg-slate-900 hover:bg-slate-800 disabled:opacity-50 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer disabled:cursor-not-allowed"
+        >
+          <Send className="h-3.5 w-3.5" />
+          Ask
+        </button>
+      </form>
+
       {turns.length === 0 && (
         <div className="text-xs text-slate-500 space-y-1.5">
-          <p className="font-semibold text-slate-600">Try saying</p>
-          <ul className="flex flex-wrap gap-2">
+          <p className="font-semibold text-slate-600">Try asking (click any)</p>
+          <div className="flex flex-wrap gap-2">
             {EXAMPLES.map((ex) => (
-              <li key={ex} className="px-2.5 py-1 rounded-full bg-slate-100 border border-slate-200 text-slate-700">
+              <button
+                key={ex}
+                type="button"
+                disabled={busy || isRecording}
+                onClick={() => void handleTextSubmit(ex)}
+                className="px-2.5 py-1 rounded-full bg-slate-100 hover:bg-slate-200 border border-slate-200 text-slate-700 transition-colors cursor-pointer disabled:opacity-50"
+              >
                 “{ex}”
-              </li>
+              </button>
             ))}
-          </ul>
+          </div>
         </div>
       )}
 

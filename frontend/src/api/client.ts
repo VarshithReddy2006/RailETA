@@ -181,6 +181,21 @@ export const apiClient = {
       headers: { 'Content-Type': contentType },
     });
   },
+  async voiceTextQuery(
+    text: string,
+    opts: { language?: string; journeyId?: string | null; pendingIntent?: 'catch_up' | null } = {}
+  ): Promise<VoiceQueryResponse> {
+    if (USE_MOCK) return mockApi.voiceTextQuery(text, opts);
+    return requestJson<VoiceQueryResponse>('/v1/voice/ask-text', {
+      method: 'POST',
+      body: JSON.stringify({
+        text,
+        language: opts.language && opts.language !== 'unknown' ? opts.language : 'unknown',
+        journey_id: opts.journeyId ?? null,
+        pending_intent: opts.pendingIntent ?? null,
+      }),
+    });
+  },
   async getAdminFleet(): Promise<AdminFleetResponse> {
     if (USE_MOCK) return mockApi.getAdminFleet();
     return requestJson<AdminFleetResponse>('/v1/admin/fleet');
