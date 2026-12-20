@@ -664,3 +664,16 @@ def test_national_schedule_train_12513_resolves_in_voice(client):
     assert "12513" in body["answer_text"]
     assert "not found" not in body["answer_text"].lower()
     assert "no live delay updates" in body["answer_text"].lower()
+
+
+def test_offline_intent_handles_regional_examples(client, monkeypatch):
+    monkeypatch.delenv("SARVAM_API_KEY", raising=False)
+    app.dependency_overrides[get_sarvam_client] = lambda: None
+
+    te_res = client.post("/v1/voice/ask-text", json={"text": "నా కనెక్షన్ అందుతుందా?"})
+    assert te_res.status_code == 200
+    assert te_res.json()["intent"] == "connection_risk"
+
+    ta_res = client.post("/v1/voice/ask-text", json={"text": "வேறு ரயில் இருக்கிறதா?"})
+    assert ta_res.status_code == 200
+    assert ta_res.json()["intent"] == "alternatives"

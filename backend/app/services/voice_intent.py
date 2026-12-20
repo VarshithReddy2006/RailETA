@@ -183,7 +183,17 @@ def extract_intent_offline(
 
     if any(
         kw in lower
-        for kw in ("catch up", "catchup", "missed my train", "missed train", "board later", "pakdu", "पकड़", "छूट")
+        for kw in (
+            "catch up",
+            "catchup",
+            "missed my train",
+            "missed train",
+            "board later",
+            "pakdu",
+            "पकड़",
+            "छूट",
+            "పట్టుకోవచ్చు",
+        )
     ):
         station = None
         if journey is not None:
@@ -195,20 +205,81 @@ def extract_intent_offline(
 
     if any(
         kw in lower
-        for kw in ("alternative", "other train", "another train", "later train", "backup", "विकल्प", "दूसरी ट्रेन", "ரயில்")
+        for kw in (
+            "alternative",
+            "other train",
+            "another train",
+            "later train",
+            "backup",
+            "विकल्प",
+            "दूसरी ट्रेन",
+            "வேறு",
+            "వేరే",
+            "ಬೇರೆ",
+            "മറ്റൊരു",
+            "অন্য",
+            "दुसरी",
+        )
     ):
         return ParsedIntent(intent="alternatives", train_number=fallback_number)
 
     if any(
         kw in lower
-        for kw in ("connection", "connecting", "transfer", "miss my", "కనెక్షన్")
+        for kw in (
+            "connection",
+            "connecting",
+            "transfer",
+            "miss my",
+            "కనెక్షన్",
+            "अंदुतुंदा",
+            "అందుతుందా",
+            "कनेक्शन",
+            "கனெக்ஷன்",
+        )
     ):
         return ParsedIntent(intent="connection_risk", train_number=fallback_number)
 
-    if any(kw in lower for kw in ("late", "delay", "eta", "arrive", "arrival", "लेट", "देर")):
+    if any(
+        kw in lower
+        for kw in (
+            "late",
+            "delay",
+            "eta",
+            "arrive",
+            "arrival",
+            "लेट",
+            "देर",
+            "ఆలస్యం",
+            "లేట్",
+            "தாமதம்",
+            "താമസം",
+            "വൈകി",
+            "দেরি",
+            "उशीर",
+        )
+    ):
         return ParsedIntent(intent="train_delay", train_number=fallback_number)
 
-    if any(kw in lower for kw in ("where", "status", "location", "running", "कहाँ", "स्थित")) or fallback_number:
+    if (
+        any(
+            kw in lower
+            for kw in (
+                "where",
+                "status",
+                "location",
+                "running",
+                "कहाँ",
+                "स्थित",
+                "ఎక్కడ",
+                "எங்கே",
+                "ಎಲ್ಲಿದೆ",
+                "എവിടെ",
+                "কোথায়",
+                "कुठे",
+            )
+        )
+        or fallback_number
+    ):
         return ParsedIntent(intent="train_status", train_number=fallback_number)
 
     # Try matching known train name words

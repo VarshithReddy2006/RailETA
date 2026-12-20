@@ -59,6 +59,20 @@ interface Turn {
   error?: string;
 }
 
+const FRIENDLY_ERROR: Record<string, string> = {
+  EMPTY_AUDIO: 'No speech was captured. Hold and speak clearly for at least 1 second.',
+  VOICE_AUDIO_REJECTED: 'Could not process that audio clip. Keep it under 15 seconds and speak clearly.',
+  VOICE_UNAVAILABLE: 'Live speech recognition is unavailable here—use the text box below to ask.',
+  UNSUPPORTED_AUDIO_TYPE: 'Your browser recorded an unsupported audio format. Try typing your question below.',
+};
+
+function toFriendlyVoiceError(err: unknown): string {
+  if (err instanceof ApiClientError && FRIENDLY_ERROR[err.code]) {
+    return FRIENDLY_ERROR[err.code];
+  }
+  return err instanceof Error ? err.message : 'Something went wrong. Please try again.';
+}
+
 function playAudio(response: VoiceQueryResponse, ref: { current: HTMLAudioElement | null }): Promise<void> {
   if (!response.audio_base64) return Promise.resolve();
   ref.current?.pause();
@@ -81,6 +95,8 @@ export function VoicePage({ journeyId, onBackToTrip, onClearStaleJourney }: Voic
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const mountedRef = useRef(true);
   const nextId = useRef(1);
+  const phaseRef = useRef(phase);
+  phaseRef.current = phase;
   const languageRef = useRef(language);
   languageRef.current = language;
   const journeyRef = useRef(journeyId);
@@ -131,13 +147,11 @@ export function VoicePage({ journeyId, onBackToTrip, onClearStaleJourney }: Voic
     } catch (err) {
       if (!mountedRef.current) return;
       setAwaiting(null);
-      const message =
-        err instanceof Error ? err.message : 'Something went wrong. Please try again.';
-      setTurns((t) => [...t, { id, error: message }]);
+      setTurns((t) => [...t, { id, error: toFriendlyVoiceError(err) }]);
     } finally {
       if (mountedRef.current) setPhase('idle');
     }
-  }, []);
+  }, [runVoiceCall]);
 
   const { isRecording, secondsLeft, error: recorderError, start, stop } = useVoiceRecorder({
     onRecorded: handleRecorded,
@@ -164,48 +178,62 @@ export function VoicePage({ journeyId, onBackToTrip, onClearStaleJourney }: Voic
   }, []);
 
   const supported = isRecordingSupported();
-  const busy = phase === 'thinking' || phase === 'speaking';
+  const isThinking = phase === 'thinking';
+  const isSpeaking = phase === 'speaking';
+
+  const stopSpeaking = () => {
+    if (audioRef.current) {
+      audioRef.current.pause();
+      audioRef.current.currentTime = 0;
+    }
+    setPhase('idle');
+  };
 
   const onMicClick = () => {
     if (isRecording) {
       stop();
-    } else if (!busy) {
+    } else if (isSpeaking) {
+      stopSpeaking();
+      void start();
+    } else if (!isThinking) {
       audioRef.current?.pause();
       void start();
     }
   };
 
-  const handleTextSubmit = useCallback(async (queryText: string) => {
-    const clean = queryText.trim();
-    if (!clean || busy) return;
-    const id = nextId.current++;
-    setPhase('thinking');
-    setTextInput('');
-    try {
-      const response = await runVoiceCall((jId) =>
-        apiClient.voiceTextQuery(clean, {
-          language: languageRef.current,
-          journeyId: jId,
-          pendingIntent: awaitingRef.current === 'missed_station' ? 'catch_up' : null,
-        })
-      );
-      if (!mountedRef.current) return;
-      setAwaiting(response.awaiting ?? null);
-      setTurns((t) => [...t, { id, response }]);
-      if (response.audio_base64) {
-        setPhase('speaking');
-        await playAudio(response, audioRef);
+  const handleTextSubmit = useCallback(
+    async (queryText: string) => {
+      const clean = queryText.trim();
+      if (!clean || phaseRef.current === 'thinking') return;
+      audioRef.current?.pause();
+      const id = nextId.current++;
+      setPhase('thinking');
+      setTextInput('');
+      try {
+        const response = await runVoiceCall((jId) =>
+          apiClient.voiceTextQuery(clean, {
+            language: languageRef.current,
+            journeyId: jId,
+            pendingIntent: awaitingRef.current === 'missed_station' ? 'catch_up' : null,
+          })
+        );
+        if (!mountedRef.current) return;
+        setAwaiting(response.awaiting ?? null);
+        setTurns((t) => [...t, { id, response }]);
+        if (response.audio_base64) {
+          setPhase('speaking');
+          await playAudio(response, audioRef);
+        }
+      } catch (err) {
+        if (!mountedRef.current) return;
+        setAwaiting(null);
+        setTurns((t) => [...t, { id, error: toFriendlyVoiceError(err) }]);
+      } finally {
+        if (mountedRef.current) setPhase('idle');
       }
-    } catch (err) {
-      if (!mountedRef.current) return;
-      setAwaiting(null);
-      const message =
-        err instanceof Error ? err.message : 'Something went wrong. Please try again.';
-      setTurns((t) => [...t, { id, error: message }]);
-    } finally {
-      if (mountedRef.current) setPhase('idle');
-    }
-  }, []);
+    },
+    [runVoiceCall]
+  );
 
   const handleFormSubmit = (e: FormEvent) => {
     e.preventDefault();
@@ -215,10 +243,10 @@ export function VoicePage({ journeyId, onBackToTrip, onClearStaleJourney }: Voic
   const status =
     phase === 'listening'
       ? `Listening… tap to stop (${secondsLeft}s)`
-      : phase === 'thinking'
+      : isThinking
         ? 'Thinking…'
-        : phase === 'speaking'
-          ? 'Speaking…'
+        : isSpeaking
+          ? 'Speaking… tap mic to interrupt'
           : 'Tap the mic and ask about your train';
 
   return (
@@ -275,12 +303,12 @@ export function VoicePage({ journeyId, onBackToTrip, onClearStaleJourney }: Voic
         <button
           type="button"
           onClick={onMicClick}
-          disabled={!supported || busy}
-          aria-label={isRecording ? 'Stop recording' : 'Start recording'}
+          disabled={!supported || isThinking}
+          aria-label={isRecording ? 'Stop recording' : isSpeaking ? 'Interrupt and record' : 'Start recording'}
           className={`h-24 w-24 rounded-full flex items-center justify-center text-white shadow-md transition-colors focus:outline-none focus:ring-4 focus:ring-slate-900/20 ${
             isRecording
               ? 'bg-red-600 hover:bg-red-700 animate-pulse cursor-pointer'
-              : busy
+              : isThinking
                 ? 'bg-slate-400 cursor-not-allowed'
                 : 'bg-slate-900 hover:bg-slate-800 cursor-pointer'
           } disabled:cursor-not-allowed`}
@@ -298,6 +326,15 @@ export function VoicePage({ journeyId, onBackToTrip, onClearStaleJourney }: Voic
         <p className="text-sm font-medium text-slate-700" role="status" aria-live="polite">
           {supported ? status : 'Voice recording is not supported in this browser.'}
         </p>
+        {isSpeaking && (
+          <button
+            type="button"
+            onClick={stopSpeaking}
+            className="text-xs font-semibold px-3 py-1 rounded-full border border-slate-200 bg-slate-50 hover:bg-slate-100 text-slate-700 cursor-pointer"
+          >
+            Stop speaking
+          </button>
+        )}
         {recorderError && (
           <p className="flex items-center gap-1.5 text-xs text-red-700">
             <AlertCircle className="h-3.5 w-3.5" />
@@ -311,7 +348,7 @@ export function VoicePage({ journeyId, onBackToTrip, onClearStaleJourney }: Voic
           type="text"
           value={textInput}
           onChange={(e) => setTextInput(e.target.value)}
-          disabled={busy || isRecording}
+          disabled={isThinking || isRecording}
           placeholder={
             awaiting === 'missed_station'
               ? 'Type the station you missed (e.g. Kazipet)...'
@@ -322,7 +359,7 @@ export function VoicePage({ journeyId, onBackToTrip, onClearStaleJourney }: Voic
         />
         <button
           type="submit"
-          disabled={busy || isRecording || !textInput.trim()}
+          disabled={isThinking || isRecording || !textInput.trim()}
           className="px-4 py-2.5 rounded-xl bg-slate-900 hover:bg-slate-800 disabled:opacity-50 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer disabled:cursor-not-allowed"
         >
           <Send className="h-3.5 w-3.5" />
@@ -338,7 +375,7 @@ export function VoicePage({ journeyId, onBackToTrip, onClearStaleJourney }: Voic
               <button
                 key={ex}
                 type="button"
-                disabled={busy || isRecording}
+                disabled={isThinking || isRecording}
                 onClick={() => void handleTextSubmit(ex)}
                 className="px-2.5 py-1 rounded-full bg-slate-100 hover:bg-slate-200 border border-slate-200 text-slate-700 transition-colors cursor-pointer disabled:opacity-50"
               >
