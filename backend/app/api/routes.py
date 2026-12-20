@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from datetime import date, datetime, timezone
 import logging
-import math
 import os
 from typing import Annotated, Any, Callable, Literal
 import importlib.util
@@ -24,7 +23,6 @@ from app.schemas import (
     CanonicalUpdate,
     ConnectionAssessment,
     ConnectionInput,
-    ExplanationDriver,
     JourneyPlanRequest,
     JourneyPlanResponse,
     ScenarioPresetId,
@@ -46,6 +44,7 @@ from app.services import (
     apply_scenario,
     evaluate_and_format_alert,
     evaluate_connection_risk,
+    generate_explanation,
     get_alternatives,
     get_route_for_journey,
     get_station_transfer_config,
@@ -190,55 +189,6 @@ def _load_updates_for_route(
         )
 
 
-def _build_drivers(
-    *,
-    anchor_station: str,
-    anchor_delay_minutes: int,
-    disruption_factor: float,
-    disrupted_section_count: int,
-    provenance: SourceProvenance,
-) -> list[ExplanationDriver]:
-    drivers = [
-        ExplanationDriver(
-            factor="Initial Delay Anchor",
-            impact_label=(
-                f"+{anchor_delay_minutes} min"
-                if anchor_delay_minutes >= 0
-                else f"{anchor_delay_minutes} min"
-            ),
-            description=(
-                f"Anchored at {anchor_station} using {provenance.type.value.lower()} "
-                f"delay of {anchor_delay_minutes} minutes."
-            ),
-        ),
-        ExplanationDriver(
-            factor="Data Provenance Notice",
-            impact_label=provenance.type.value,
-            description=(
-                "Forecast uses Monte Carlo section propagation from simulated scenario inputs."
-                if provenance.type.value == "SIMULATED"
-                else (
-                    f"Forecast uses {provenance.type.value.lower()} updates "
-                    f"({provenance.freshness.value})."
-                )
-            ),
-        ),
-    ]
-    if not math.isclose(disruption_factor, 1.0, rel_tol=1e-6):
-        drivers.insert(
-            1,
-            ExplanationDriver(
-                factor="Corridor Disruption Factor",
-                impact_label=f"{disruption_factor:.2f}x",
-                description=(
-                    f"Disruption multiplier {disruption_factor:.2f}x applied across "
-                    f"{disrupted_section_count} corridor section(s)."
-                ),
-            ),
-        )
-    return drivers
-
-
 def _build_plan_response(
     *,
     journey_id: str,
@@ -381,12 +331,10 @@ def _build_plan_response(
             exclude_train_id=route["train_id"],
         )
 
-    drivers = _build_drivers(
-        anchor_station=propagation.anchor_station,
-        anchor_delay_minutes=propagation.anchor_delay_minutes,
-        disruption_factor=propagation.disruption_factor,
-        disrupted_section_count=propagation.disrupted_section_count,
-        provenance=provenance,
+    drivers = generate_explanation(
+        propagation,
+        provenance,
+        sections_override=enriched_sections,
     )
 
     response = JourneyPlanResponse(
