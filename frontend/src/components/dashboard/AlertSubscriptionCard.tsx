@@ -19,7 +19,7 @@ export function AlertSubscriptionCard({ onSubscribe }: AlertSubscriptionCardProp
     setError(null);
     const trimmed = email.trim();
     if (!trimmed || !trimmed.includes('@')) {
-      setError('Enter a valid email address to receive alerts.');
+      setError('Enter a valid email address for AWS SNS alerts.');
       return;
     }
     setIsSubmitting(true);
@@ -32,7 +32,7 @@ export function AlertSubscriptionCard({ onSubscribe }: AlertSubscriptionCardProp
       setSubscription(res);
     } catch (err) {
       if (err instanceof ApiClientError && err.status === 404) {
-        setError('Email alerts are temporarily unavailable.');
+        setError('AWS SNS alert endpoint is not enabled on this backend build yet.');
       } else {
         setError(err instanceof Error ? err.message : 'Failed to subscribe to alerts.');
       }
@@ -44,56 +44,54 @@ export function AlertSubscriptionCard({ onSubscribe }: AlertSubscriptionCardProp
   return (
     <section className="bg-white rounded-2xl border border-slate-200 p-5 shadow-xs space-y-3">
       <div className="flex items-center gap-2">
-        <Bell className="h-4 w-4 text-blue-700" />
-        <h2 className="text-sm font-bold text-slate-900">Get Delay Alerts</h2>
+        <Bell className="h-4 w-4 text-slate-700" />
+        <h2 className="text-sm font-bold text-slate-900">Delay &amp; Risk Alerts (AWS SNS)</h2>
       </div>
 
       {subscription ? (
-        <div className="rounded-xl border border-emerald-200 bg-emerald-50 p-3.5 space-y-1">
+        <div className="rounded-xl border border-emerald-200 bg-emerald-50 p-3.5 space-y-1.5">
           <div className="flex items-center gap-1.5 text-xs font-bold text-emerald-900">
             <CheckCircle2 className="h-4 w-4 text-emerald-600" />
-            Alert subscribed for {subscription.destination}
+            {subscription.status} · {subscription.threshold}
           </div>
-          <p className="text-[11px] text-emerald-800">
-            We will email you if your arrival risk increases.
+          <p className="text-xs text-emerald-800">
+            Destination: <span className="font-mono">{subscription.destination}</span>
           </p>
+          <p className="text-[11px] text-emerald-700">{subscription.notice}</p>
         </div>
       ) : (
         <form onSubmit={handleSubmit} className="space-y-2.5">
           {error && <p className="text-xs text-red-600">{error}</p>}
+          <input
+            type="email"
+            value={email}
+            onChange={(e) => setEmail(e.target.value)}
+            placeholder="passenger@example.com"
+            aria-label="Alert email destination"
+            className="w-full px-3 py-2 text-xs rounded-lg border border-slate-300 focus:outline-none focus:ring-2 focus:ring-slate-900/15"
+          />
           <div className="flex items-center gap-2">
-            <input
-              type="email"
-              value={email}
-              onChange={(e) => setEmail(e.target.value)}
-              placeholder="passenger@example.com"
-              aria-label="Alert email destination"
-              className="flex-1 min-w-0 px-3 py-2 text-xs rounded-lg border border-slate-300 focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600"
-            />
-            <button
-              type="submit"
-              disabled={isSubmitting}
-              className="px-3.5 py-2 rounded-lg bg-blue-700 hover:bg-blue-800 text-white text-xs font-semibold inline-flex items-center gap-1.5 disabled:opacity-60 cursor-pointer shrink-0"
-            >
-              {isSubmitting && <Loader2 className="h-3 w-3 animate-spin" />}
-              Notify Me
-            </button>
-          </div>
-          <div className="flex items-center justify-between gap-2 text-[11px] text-slate-500">
-            <label htmlFor="alertThreshold" className="sr-only">
-              Alert preference
-            </label>
             <select
-              id="alertThreshold"
               value={threshold}
               onChange={(e) => setThreshold(e.target.value as 'AT_RISK' | 'HIGH_RISK')}
               aria-label="Alert risk threshold"
-              className="px-2 py-1 text-[11px] rounded-md border border-slate-200 bg-slate-50 text-slate-700 focus:outline-none"
+              className="flex-1 px-2.5 py-2 text-xs rounded-lg border border-slate-300 bg-white focus:outline-none"
             >
-              <option value="AT_RISK">Alert if connection is tight or missed</option>
-              <option value="HIGH_RISK">Alert only if connection is likely missed</option>
+              <option value="AT_RISK">Notify at AT_RISK or worse</option>
+              <option value="HIGH_RISK">Notify only at HIGH_RISK</option>
             </select>
+            <button
+              type="submit"
+              disabled={isSubmitting}
+              className="px-3 py-2 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold inline-flex items-center gap-1.5 disabled:opacity-60 cursor-pointer"
+            >
+              {isSubmitting && <Loader2 className="h-3 w-3 animate-spin" />}
+              Subscribe
+            </button>
           </div>
+          <p className="text-[11px] text-slate-500">
+            Alert delivery depends on upstream update availability and SNS subscription confirmation.
+          </p>
         </form>
       )}
     </section>

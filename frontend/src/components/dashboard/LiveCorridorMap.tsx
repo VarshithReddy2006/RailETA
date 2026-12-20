@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import L from 'leaflet';
-import { Pause, Play, RotateCcw } from 'lucide-react';
+import { CloudFog, Pause, Play, RotateCcw } from 'lucide-react';
 import { getStationCoords } from '../../data/stationCoords';
 import type { JourneyPlanResponse } from '../../types/api';
 import { formatLocalTime, formatSignedMinutes } from '../../utils/timeFormat';
@@ -26,6 +26,8 @@ export function LiveCorridorMap({ data }: LiveCorridorMapProps) {
           : getStationCoords(section.station_code, idx, data.sections.length),
     }));
   }, [data.sections]);
+
+  const hasFog = data.sections.some((s) => s.is_disrupted);
 
   const currentPosition = useMemo(() => {
     if (points.length === 0) return null;
@@ -75,7 +77,7 @@ export function LiveCorridorMap({ data }: LiveCorridorMapProps) {
 
     // Full railway track polyline passing through every station on the journey
     L.polyline(latLngs, {
-      color: '#1d4ed8',
+      color: '#0f172a',
       weight: 3.5,
       opacity: 0.85,
     }).addTo(map);
@@ -212,29 +214,46 @@ export function LiveCorridorMap({ data }: LiveCorridorMapProps) {
           )}
         </div>
 
-        <div className="flex items-center gap-3 text-xs text-slate-600">
-          <span className="inline-flex items-center gap-1.5">
-            <span className="h-2.5 w-2.5 rounded-full bg-emerald-600" />
-            Clear
-          </span>
-          <span className="inline-flex items-center gap-1.5">
-            <span className="h-2.5 w-2.5 rounded-full bg-amber-500" />
-            Fog
+        <div className="flex items-center gap-2">
+          {hasFog && (
+            <span className="inline-flex items-center gap-1 text-[11px] font-semibold px-2.5 py-1 rounded-full bg-amber-50 text-amber-800 border border-amber-200">
+              <CloudFog className="h-3.5 w-3.5" />
+              Fog Zone
+            </span>
+          )}
+          <span
+            className={`text-[11px] font-bold px-2.5 py-1 rounded-full border ${
+              data.source.type === 'CROWDSOURCED' ||
+              Boolean(data.warnings?.includes('PASSENGER_REPORTED_ANCHOR'))
+                ? 'bg-indigo-50 text-indigo-800 border-indigo-200'
+                : data.source.type === 'LIVE' || data.scenario_source === 'GEO_WEATHER'
+                  ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                  : 'bg-sky-50 text-sky-900 border-sky-200'
+            }`}
+          >
+            {data.source.type === 'CROWDSOURCED' ||
+            Boolean(data.warnings?.includes('PASSENGER_REPORTED_ANCHOR'))
+              ? 'CROWDSOURCED (UNVERIFIED)'
+              : data.source.type === 'LIVE'
+                ? 'LIVE CORRIDOR'
+                : data.scenario_source === 'GEO_WEATHER'
+                  ? 'OPEN-METEO FORECAST'
+                  : 'WEATHER-AWARE ROUTE'}
           </span>
         </div>
       </div>
 
-      <div className="relative isolate overflow-hidden h-80 sm:h-[420px] lg:flex-1 lg:min-h-[420px] w-full bg-slate-100">
+      <div className="relative h-80 sm:h-[420px] lg:flex-1 lg:min-h-[420px] w-full bg-slate-100">
         <div ref={containerRef} className="h-full w-full z-0" />
 
         <div className="absolute bottom-3 left-3 z-[400] flex items-center gap-1.5 bg-white/95 backdrop-blur-xs border border-slate-200 rounded-xl px-2.5 py-1.5 shadow-sm">
           <button
             type="button"
             onClick={() => setIsPlaying((p) => !p)}
-            className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-800 hover:text-blue-700 px-1.5 py-0.5 cursor-pointer"
+            className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-800 hover:text-slate-950 px-1.5 py-0.5 cursor-pointer"
           >
             {isPlaying ? <Pause className="h-3.5 w-3.5" /> : <Play className="h-3.5 w-3.5" />}
-            {isPlaying ? 'Pause' : 'Play'}
+            {isPlaying ? 'Pause Train' : 'Play Train'}
           </button>
           <span className="text-slate-300">|</span>
           <button
@@ -247,16 +266,26 @@ export function LiveCorridorMap({ data }: LiveCorridorMapProps) {
             Restart
           </button>
         </div>
+      </div>
 
-        <div className="absolute bottom-3 right-3 z-[400] hidden sm:flex items-center gap-2.5 bg-white/95 backdrop-blur-xs border border-slate-200 rounded-xl px-3 py-1.5 shadow-sm text-[11px] text-slate-600">
-          <span className="font-medium text-slate-800">{points.length} stops</span>
-          <span className="inline-flex items-center gap-1">
-            <span className="h-2 w-2 rounded-full bg-emerald-600" /> Clear
+      <div className="px-4 py-2 bg-slate-50 border-t border-slate-200 text-[11px] text-slate-500 flex flex-wrap items-center justify-between gap-2">
+        <span className="inline-flex flex-wrap items-center gap-3">
+          <span>
+            Mapped <strong>{points.length} stations</strong>
           </span>
           <span className="inline-flex items-center gap-1">
-            <span className="h-2 w-2 rounded-full bg-amber-500" /> Fog
+            <span className="h-2 w-2 rounded-full bg-emerald-600" /> Clear Track
           </span>
-        </div>
+          <span className="inline-flex items-center gap-1">
+            <span className="h-2 w-2 rounded-full bg-amber-500" /> Mist
+          </span>
+          <span className="inline-flex items-center gap-1">
+            <span className="h-2 w-2 rounded-full bg-red-600" /> Dense Fog Forecast
+          </span>
+        </span>
+        <span className="tabular-nums font-medium text-slate-600">
+          Progress: {Math.round(progress * 100)}%
+        </span>
       </div>
     </section>
   );

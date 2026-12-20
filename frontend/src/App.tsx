@@ -147,14 +147,29 @@ export default function App() {
       throw new Error('No active journey for check-in.');
     }
     const res = await apiClient.submitTrainCheckin(journeyData.train_id, payload);
-    // Reflect the crowdsourced delay immediately on the active journey prediction
-    const delay = res.reported_delay_minutes;
-    const preset = delay >= 35 ? 'severe_fog' : delay >= 15 ? 'moderate_delay' : 'clear';
-    const updated = await apiClient.simulateJourney(journeyData.journey_id, {
-      preset_id: preset,
-      delay_minutes: delay,
-    });
+    // Re-plan against the backend/mock repo so the stored passenger check-in re-anchors
+    // the route with PASSENGER_REPORTED_ANCHOR and CROWDSOURCED provenance instead of
+    // overwriting provenance with a What-If SIMULATED run.
+    const baseRequest: JourneyPlanRequest =
+      lastRequest
+        ? { ...lastRequest, scenario: undefined, apply_corridor_weather: true }
+        : {
+            train_id: journeyData.train_id,
+            origin_station: journeyData.origin_station,
+            destination_station: journeyData.destination_station,
+            journey_date: journeyData.journey_date,
+            connection: journeyData.connection
+              ? {
+                  departure_at: journeyData.connection.departure_at,
+                  minimum_transfer_minutes: journeyData.connection.minimum_transfer_minutes,
+                  transfer_source: journeyData.connection.transfer_source,
+                }
+              : undefined,
+            apply_corridor_weather: true,
+          };
+    const updated = await apiClient.planJourney(baseRequest);
     setJourneyData(updated);
+    setUrlJourneyId(updated.journey_id);
     return res;
   };
 

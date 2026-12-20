@@ -448,7 +448,22 @@ export const mockApi = {
       : corridor
         ? 'ADMIN_BROADCAST'
         : 'DEFAULT';
-    return buildDynamicMockResponse(id, req, delay, preset, stale, scenarioSource);
+    const resp = await buildDynamicMockResponse(id, req, delay, preset, stale, scenarioSource);
+    if (chk) {
+      resp.source = {
+        ...resp.source,
+        type: 'CROWDSOURCED',
+        name: 'RailETA Crowdsourced Passenger Check-in (Unverified)',
+        observed_at: chk.observed_at,
+        age_minutes: 0,
+        freshness: 'FRESH',
+      };
+      if (!resp.warnings.includes('PASSENGER_REPORTED_ANCHOR')) {
+        resp.warnings = ['PASSENGER_REPORTED_ANCHOR', ...resp.warnings];
+      }
+      persistMockEntry(id, req, resp);
+    }
+    return resp;
   },
 
   async getJourney(journeyId: string): Promise<JourneyPlanResponse> {

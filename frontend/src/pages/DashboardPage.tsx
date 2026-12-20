@@ -8,6 +8,7 @@ import type {
   TrainCheckinResponse,
 } from '../types/api';
 import { ContextBar } from '../components/dashboard/ContextBar';
+import { CrossingWeatherStrip } from '../components/dashboard/CrossingWeatherStrip';
 import { StaleBanner } from '../components/dashboard/StaleBanner';
 import { SimpleArrivalCard } from '../components/dashboard/SimpleArrivalCard';
 import { ConnectionAssessmentCard } from '../components/dashboard/ConnectionAssessmentCard';
@@ -118,19 +119,15 @@ export function DashboardPage({
       )}
 
       <ContextBar data={data} />
+      <CrossingWeatherStrip sections={data.sections} />
       <StaleBanner source={data.source} />
 
-      {/* Read-Only Passenger View: Arrival + Connection + Later Trains + Alerts (Left) + Route Map (Right) */}
+      {/* Read-Only Passenger View: Arrival + Connection + AWS Alerts (Left) + Fog Route Map (Right) */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-stretch">
         <div className="lg:col-span-5 space-y-4 flex flex-col">
           <SimpleArrivalCard data={data} />
           <ConnectionAssessmentCard connection={data.connection} onOpenHelpline={onOpenHelpline} />
-          <AlternativesCard
-            alternatives={data.alternatives}
-            destinationName={
-              data.sections[data.sections.length - 1]?.station_name ?? data.destination_station
-            }
-          />
+          <AlternativesCard alternatives={data.alternatives} />
           <AlertSubscriptionCard onSubscribe={onSubscribeAlert} />
         </div>
 
