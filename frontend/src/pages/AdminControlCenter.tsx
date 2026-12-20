@@ -691,8 +691,11 @@ export function AdminControlCenter({
           <div className="lg:col-span-8">
             <AdminFleetMap
               trains={
-                selectedTrain && !filteredTrains.some((t) => t.train_id === selectedTrain.train_id)
-                  ? [...filteredTrains, selectedTrain]
+                selectedTrain
+                  ? [
+                      ...filteredTrains.filter((t) => t.train_id !== selectedTrain.train_id),
+                      selectedTrain,
+                    ]
                   : filteredTrains
               }
               nationalTrains={filteredNationalTrains}
