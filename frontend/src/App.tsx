@@ -1,10 +1,17 @@
-import { useCallback, useEffect, useState } from 'react';
+import { Suspense, lazy, useCallback, useEffect, useState } from 'react';
 import { apiClient, hasAdminAccessConfigured, isAdminSwitcherVisible } from './api/client';
 import { Navbar } from './components/common/Navbar';
-import { AdminControlCenter } from './pages/AdminControlCenter';
-import { DashboardPage } from './pages/DashboardPage';
 import { SetupPage } from './pages/SetupPage';
-import { VoicePage } from './pages/VoicePage';
+
+const AdminControlCenter = lazy(() =>
+  import('./pages/AdminControlCenter').then((m) => ({ default: m.AdminControlCenter }))
+);
+const DashboardPage = lazy(() =>
+  import('./pages/DashboardPage').then((m) => ({ default: m.DashboardPage }))
+);
+const VoicePage = lazy(() =>
+  import('./pages/VoicePage').then((m) => ({ default: m.VoicePage }))
+);
 import type {
   AlertSubscriptionRequest,
   JourneyPlanRequest,
@@ -180,44 +187,52 @@ export default function App() {
       />
 
       <main className="flex-1">
-        {roleMode === 'admin' ? (
-          <AdminControlCenter
-            searchQuery={adminSearchQuery}
-            isAddTrainOpen={isAddTrainOpen}
-            onCloseAddTrain={() => setIsAddTrainOpen(false)}
-            onThreatCountChange={setThreatCount}
-            onAdminAuthChange={() => setAdminAuthRevision((n) => n + 1)}
-            onExitAdmin={() => setRoleMode('passenger')}
-            focusThreatenedSignal={focusThreatenedSignal}
-          />
-        ) : view === 'voice' ? (
-          <VoicePage
-            journeyId={journeyData?.journey_id ?? null}
-            onBackToTrip={journeyData ? () => setView('dashboard') : undefined}
-          />
-        ) : view === 'setup' ? (
-          <SetupPage
-            onSubmit={handlePlanJourney}
-            isLoading={isLoading}
-            errorMessage={errorMessage}
-          />
-        ) : (
-          <DashboardPage
-            data={journeyData}
-            isLoading={isLoading}
-            errorMessage={errorMessage}
-            onRetry={handleRetry}
-            onGoHome={() => {
-              setErrorMessage(null);
-              setLastLookupId(null);
-              setView('setup');
-              setUrlJourneyId(null);
-            }}
-            onSubscribeAlert={handleSubscribeAlert}
-            onSimulate={handleSimulateJourney}
-            onCheckin={handleTrainCheckin}
-          />
-        )}
+        <Suspense
+          fallback={
+            <div className="max-w-5xl mx-auto px-4 py-12 text-center text-sm text-slate-500">
+              Loading view...
+            </div>
+          }
+        >
+          {roleMode === 'admin' ? (
+            <AdminControlCenter
+              searchQuery={adminSearchQuery}
+              isAddTrainOpen={isAddTrainOpen}
+              onCloseAddTrain={() => setIsAddTrainOpen(false)}
+              onThreatCountChange={setThreatCount}
+              onAdminAuthChange={() => setAdminAuthRevision((n) => n + 1)}
+              onExitAdmin={() => setRoleMode('passenger')}
+              focusThreatenedSignal={focusThreatenedSignal}
+            />
+          ) : view === 'voice' ? (
+            <VoicePage
+              journeyId={journeyData?.journey_id ?? null}
+              onBackToTrip={journeyData ? () => setView('dashboard') : undefined}
+            />
+          ) : view === 'setup' ? (
+            <SetupPage
+              onSubmit={handlePlanJourney}
+              isLoading={isLoading}
+              errorMessage={errorMessage}
+            />
+          ) : (
+            <DashboardPage
+              data={journeyData}
+              isLoading={isLoading}
+              errorMessage={errorMessage}
+              onRetry={handleRetry}
+              onGoHome={() => {
+                setErrorMessage(null);
+                setLastLookupId(null);
+                setView('setup');
+                setUrlJourneyId(null);
+              }}
+              onSubscribeAlert={handleSubscribeAlert}
+              onSimulate={handleSimulateJourney}
+              onCheckin={handleTrainCheckin}
+            />
+          )}
+        </Suspense>
       </main>
     </div>
   );
