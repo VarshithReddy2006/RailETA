@@ -19,7 +19,7 @@ import {
   Volume2,
   X,
 } from 'lucide-react';
-import { apiClient } from '../../api/client';
+import { ApiClientError, apiClient } from '../../api/client';
 import {
   buildPnrSmsCommand,
   buildStaticHelplineDirectory,
@@ -266,26 +266,36 @@ export function HelplineModal({
         refs.map(async (ref) => {
           try {
             const data = await apiClient.getHelplineRequest(ref.ticket_id, ref.access_token);
-            return [ref.ticket_id, { data }] as const;
+            return { ticketId: ref.ticket_id, entry: { data }, notFound: false };
           } catch (err) {
-            return [
-              ref.ticket_id,
-              { error: err instanceof Error ? err.message : 'Unable to refresh ticket.' },
-            ] as const;
+            const isNotFound =
+              (err instanceof ApiClientError && err.status === 404) ||
+              (err instanceof Error && /not found/i.test(err.message));
+            return {
+              ticketId: ref.ticket_id,
+              entry: {
+                error: err instanceof Error ? err.message : 'Unable to refresh ticket.',
+              },
+              notFound: isNotFound,
+            };
           }
         })
       );
-      setTrackedTickets(Object.fromEntries(results));
-      if (lastCreatedTicket) {
-        const match = results.find(([id]) => id === lastCreatedTicket.ticket_id)?.[1];
-        if (match && 'data' in match && match.data) {
-          setLastCreatedTicket(match.data);
-        }
+      const missingIds = new Set(results.filter((r) => r.notFound).map((r) => r.ticketId));
+      if (missingIds.size > 0) {
+        const survivingRefs = refs.filter((r) => !missingIds.has(r.ticket_id));
+        saveStoredTicketRefs(survivingRefs);
+        setSavedRefs(survivingRefs);
       }
+      setTrackedTickets(
+        Object.fromEntries(
+          results.filter((r) => !r.notFound).map((r) => [r.ticketId, r.entry])
+        )
+      );
     } finally {
       setIsRefreshingTickets(false);
     }
-  }, [lastCreatedTicket]);
+  }, []);
 
   // Poll My Tickets every 30s while modal is open (#13)
   useEffect(() => {
@@ -367,6 +377,9 @@ export function HelplineModal({
   };
 
   const isEmergencyCategory = category === 'EMERGENCY_139_ESCALATION';
+  const displayedCreatedTicket = lastCreatedTicket
+    ? (trackedTickets[lastCreatedTicket.ticket_id]?.data ?? lastCreatedTicket)
+    : null;
 
   return (
     <div
@@ -725,18 +738,18 @@ export function HelplineModal({
 
           {tab === 'ticket' && (
             <div className="space-y-4">
-              {lastCreatedTicket ? (
+              {displayedCreatedTicket ? (
                 <div className="rounded-xl border border-emerald-200 bg-emerald-50/70 p-4 space-y-3">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex items-center gap-2">
                       <CheckCircle2 className="h-4 w-4 text-emerald-600" />
                       <span className="text-sm font-bold text-emerald-950">
-                        Anonymous Issue Ticket Logged: {lastCreatedTicket.ticket_id}
+                        Anonymous Issue Ticket Logged: {displayedCreatedTicket.ticket_id}
                       </span>
                     </div>
                     <div className="flex items-center gap-2">
                       <span className="px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-white border border-emerald-300 text-emerald-900">
-                        Status: {lastCreatedTicket.status}
+                        Status: {displayedCreatedTicket.status}
                       </span>
                       <button
                         type="button"
@@ -752,11 +765,11 @@ export function HelplineModal({
                     private access token (no phone number or email stored on RailETA servers).
                   </p>
                   <div className="rounded-lg bg-white border border-emerald-200 p-3 text-xs text-slate-800">
-                    <strong>Immediate Next Step:</strong> {lastCreatedTicket.recommended_action}
+                    <strong>Immediate Next Step:</strong> {displayedCreatedTicket.recommended_action}
                   </div>
-                  {lastCreatedTicket.operator_note && (
+                  {displayedCreatedTicket.operator_note && (
                     <div className="rounded-lg bg-amber-50 border border-amber-200 p-3 text-xs text-amber-950">
-                      <strong>Operator Update:</strong> {lastCreatedTicket.operator_note}
+                      <strong>Operator Update:</strong> {displayedCreatedTicket.operator_note}
                     </div>
                   )}
                   <button
@@ -939,7 +952,7 @@ export function HelplineModal({
                                     : 'bg-slate-200 text-slate-800'
                               }`}
                             >
-                              {tk?.status ?? 'CHECKING...'}
+                              {tk?.status ?? (entry?.error ? 'UNAVAILABLE' : 'CHECKING...')}
                             </span>
                             <button
                               type="button"

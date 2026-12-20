@@ -457,7 +457,7 @@ export function AdminControlCenter({
   );
 
   const openHelplineCount = useMemo(
-    () => helplineTickets.filter((t) => t.status !== 'RESOLVED').length,
+    () => helplineTickets.filter((t) => t.status === 'OPEN').length,
     [helplineTickets]
   );
 

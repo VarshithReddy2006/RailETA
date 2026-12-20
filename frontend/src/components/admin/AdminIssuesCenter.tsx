@@ -96,8 +96,13 @@ export function AdminIssuesCenter({
     );
   }, [ticketQuery, tickets]);
 
-  const unresolvedCount = useMemo(
-    () => tickets.filter((t) => t.status !== 'RESOLVED').length,
+  const openStatusCount = useMemo(
+    () => tickets.filter((t) => t.status === 'OPEN').length,
+    [tickets]
+  );
+
+  const acknowledgedCount = useMemo(
+    () => tickets.filter((t) => t.status === 'ACKNOWLEDGED').length,
     [tickets]
   );
 
@@ -120,9 +125,14 @@ export function AdminIssuesCenter({
               <h2 className="text-sm font-bold text-slate-900">
                 Passenger Issues &amp; Corridor Incident Queue
               </h2>
-              {unresolvedCount > 0 && (
+              {openStatusCount > 0 && (
                 <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-red-100 text-red-800">
-                  {unresolvedCount} Open
+                  {openStatusCount} Open
+                </span>
+              )}
+              {acknowledgedCount > 0 && (
+                <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-100 text-amber-900">
+                  {acknowledgedCount} Acknowledged
                 </span>
               )}
               {checkinTrains.length > 0 && (
