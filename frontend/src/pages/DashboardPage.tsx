@@ -27,6 +27,7 @@ interface DashboardPageProps {
   onSubscribeAlert: (payload: AlertSubscriptionRequest) => Promise<AlertSubscriptionResponse>;
   onSimulate: (payload: SimulateRequest) => Promise<void>;
   onCheckin: (payload: TrainCheckinRequest) => Promise<TrainCheckinResponse>;
+  onOpenHelpline: () => void;
 }
 
 export function DashboardPage({
@@ -38,6 +39,7 @@ export function DashboardPage({
   onSubscribeAlert,
   onSimulate,
   onCheckin,
+  onOpenHelpline,
 }: DashboardPageProps) {
   if (isLoading && !data) {
     return (
@@ -124,7 +126,7 @@ export function DashboardPage({
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-stretch">
         <div className="lg:col-span-5 space-y-4 flex flex-col">
           <SimpleArrivalCard data={data} />
-          <ConnectionAssessmentCard connection={data.connection} />
+          <ConnectionAssessmentCard connection={data.connection} onOpenHelpline={onOpenHelpline} />
           <AlternativesCard alternatives={data.alternatives} />
           <AlertSubscriptionCard onSubscribe={onSubscribeAlert} />
         </div>

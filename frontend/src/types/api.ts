@@ -444,3 +444,85 @@ export interface JourneyCompareResponse {
   trains: TrainFogOption[];
   note: string;
 }
+
+export interface HelplineChannelItem {
+  id: string;
+  name: string;
+  number: string;
+  dial_uri: string;
+  alt_number?: string | null;
+  email?: string | null;
+  portal_url?: string | null;
+  ivr_steps: string[];
+  availability: string;
+  category: string;
+  description: string;
+}
+
+export interface OfflineSmsCommand {
+  id: string;
+  label: string;
+  command_text: string;
+  sms_uri: string;
+  description: string;
+}
+
+export interface HelplineDirectoryResponse {
+  status: 'OK';
+  recommended_channel_id: string;
+  recommended_reason: string;
+  channels: HelplineChannelItem[];
+  sms_commands: OfflineSmsCommand[];
+  railmadad_url: string;
+  irctc_equery_url: string;
+  irctc_tdr_email: string;
+  mailto_tdr_uri?: string | null;
+  prefilled_complaint_summary: string;
+  spoken_script: string;
+}
+
+export type HelplineCategory =
+  | 'MISSED_CONNECTION_TDR'
+  | 'EMERGENCY_139_ESCALATION'
+  | 'FOG_DELAY_ASSISTANCE'
+  | 'GENERAL_SUPPORT';
+
+export type HelplineContactMethod = 'PHONE' | 'EMAIL';
+export type HelplineTicketStatus = 'OPEN' | 'ACKNOWLEDGED' | 'RESOLVED';
+
+export interface HelplineRequestCreate {
+  category: HelplineCategory;
+  contact_method: HelplineContactMethod;
+  contact_value: string;
+  train_id?: string | null;
+  journey_id?: string | null;
+  station_code?: string | null;
+  notes?: string;
+}
+
+export interface HelplineTicketResponse {
+  ticket_id: string;
+  status: HelplineTicketStatus;
+  category: HelplineCategory;
+  contact_method: HelplineContactMethod;
+  contact_masked: string;
+  train_id?: string | null;
+  journey_id?: string | null;
+  station_code?: string | null;
+  notes: string;
+  recommended_action: string;
+  dispatch_mode: 'SNS_OPERATOR_ALERT' | 'OPERATOR_QUEUE';
+  operator_note?: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface HelplineTicketListResponse {
+  status: 'OK';
+  tickets: HelplineTicketResponse[];
+}
+
+export interface HelplineAdminUpdateRequest {
+  status: HelplineTicketStatus;
+  operator_note: string;
+}

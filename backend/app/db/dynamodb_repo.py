@@ -650,3 +650,87 @@ class JourneyRepository:
             if isinstance(payload, dict):
                 return payload
         return None
+
+    def save_helpline_ticket(
+        self,
+        ticket_id: str,
+        ticket_payload: Mapping[str, Any],
+        *,
+        ttl_seconds: int = 7 * 86400,
+    ) -> dict[str, Any]:
+        """Persist a non-PII helpline callback/support ticket under ``HELPLINE#TICKETS``."""
+        clean_id = _require_identifier(ticket_id, "ticket_id")
+        clean_payload = _normalize_timestamp_fields(_to_json_compatible(ticket_payload))
+        if not isinstance(clean_payload, dict):
+            raise TypeError("ticket_payload must be a mapping.")
+        now_epoch = int(datetime.now(timezone.utc).timestamp())
+        item: dict[str, Any] = {
+            "PK": "HELPLINE#TICKETS",
+            "SK": f"TICKET#{clean_id}",
+            "entity_type": "HELPLINE_TICKET",
+            "ticket_id": clean_id,
+            "created_at": str(clean_payload.get("created_at") or normalize_utc_iso()),
+            "ttl": now_epoch + max(300, int(ttl_seconds)),
+            "payload": clean_payload,
+        }
+        self._table.put_item(Item=_to_dynamo_value(item))
+        return _from_dynamo_value(clean_payload)
+
+    def get_helpline_ticket(self, ticket_id: str) -> dict[str, Any] | None:
+        """Load one helpline ticket by ID if present and non-expired."""
+        clean_id = _require_identifier(ticket_id, "ticket_id")
+        raw = self._table.get_item(
+            Key={"PK": "HELPLINE#TICKETS", "SK": f"TICKET#{clean_id}"},
+            ConsistentRead=True,
+        ).get("Item")
+        if not raw:
+            return None
+        now_epoch = int(datetime.now(timezone.utc).timestamp())
+        if self._is_expired(raw, now_epoch):
+            return None
+        parsed = _from_dynamo_value(raw)
+        payload = parsed.get("payload")
+        return payload if isinstance(payload, dict) else None
+
+    def list_helpline_tickets(self, *, limit: int = 40) -> list[dict[str, Any]]:
+        """List recent non-expired helpline tickets ordered newest-first."""
+        now_epoch = int(datetime.now(timezone.utc).timestamp())
+        tickets: list[dict[str, Any]] = []
+        query_kwargs: dict[str, Any] = {
+            "KeyConditionExpression": Key("PK").eq("HELPLINE#TICKETS") & Key("SK").begins_with("TICKET#"),
+            "ConsistentRead": True,
+        }
+        while True:
+            response = self._table.query(**query_kwargs)
+            for item in response.get("Items") or []:
+                if self._is_expired(item, now_epoch):
+                    continue
+                parsed = _from_dynamo_value(item)
+                payload = parsed.get("payload")
+                if isinstance(payload, dict):
+                    tickets.append(payload)
+            last_key = response.get("LastEvaluatedKey")
+            if not last_key:
+                break
+            query_kwargs["ExclusiveStartKey"] = last_key
+        tickets.sort(key=lambda t: str(t.get("created_at", "")), reverse=True)
+        return tickets[: max(1, limit)]
+
+    def update_helpline_ticket_status(
+        self,
+        ticket_id: str,
+        *,
+        status: str,
+        operator_note: str = "",
+    ) -> dict[str, Any] | None:
+        """Update status and operator note on an existing helpline ticket."""
+        existing = self.get_helpline_ticket(ticket_id)
+        if existing is None:
+            return None
+        updated = {
+            **existing,
+            "status": status,
+            "operator_note": operator_note.strip() or existing.get("operator_note") or "",
+            "updated_at": normalize_utc_iso(),
+        }
+        return self.save_helpline_ticket(ticket_id, updated)

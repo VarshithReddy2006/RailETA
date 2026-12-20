@@ -1,0 +1,59 @@
+{
+  "version": "1.0.0",
+  "source": "Official Indian Railways, RailMadad & IRCTC Public Helplines",
+  "channels": [
+    {
+      "id": "139_emergency",
+      "name": "RailMadad Emergency (Medical & Security)",
+      "number": "139",
+      "dial_uri": "tel:139",
+      "ivr_steps": ["Dial 139", "Press 1 (Medical & Security Emergency)"],
+      "availability": "24x7 · 12 Indian Languages",
+      "category": "EMERGENCY",
+      "description": "Fast-track onboard medical aid, accident, security, and RPF assistance (legacy 182 merged into 139)."
+    },
+    {
+      "id": "139_general",
+      "name": "RailMadad General Enquiry & Complaints",
+      "number": "139",
+      "dial_uri": "tel:139",
+      "ivr_steps": [
+        "Dial 139",
+        "Press 2 (Train Arrival/PNR Enquiry) or Press 4 (Coach/Catering Complaint)",
+        "Press * to speak directly with a call center executive"
+      ],
+      "availability": "24x7 · 12 Indian Languages",
+      "category": "ENQUIRY_COMPLAINT",
+      "description": "Official single-window Indian Railways helpline for running status, wheelchair, catering, cleanliness, and vigilance."
+    },
+    {
+      "id": "14646_irctc",
+      "name": "IRCTC Ticket, TDR & Refund Care",
+      "number": "14646",
+      "dial_uri": "tel:14646",
+      "alt_number": "+91-8044647999",
+      "email": "etickets@irctc.co.in",
+      "portal_url": "https://equery.irctc.co.in",
+      "ivr_steps": ["Dial 14646 (or +91-8044647999)", "Select TDR / Refund / E-Ticket Status"],
+      "availability": "24x7 · Multilingual",
+      "category": "TDR_REFUND",
+      "description": "Official IRCTC helpline for missed-connection TDR claims (Rule 13(3)), >3h delayed train refunds, and online cancellations."
+    },
+    {
+      "id": "112_national",
+      "name": "National Emergency Support (ERSS)",
+      "number": "112",
+      "dial_uri": "tel:112",
+      "ivr_steps": ["Dial 112 for Police, Ambulance, or Fire"],
+      "availability": "24x7 Pan-India",
+      "category": "NATIONAL_EMERGENCY",
+      "description": "All-India emergency response backup outside railway premises or in critical distress."
+    }
+  ],
+  "portals": {
+    "railmadad_url": "https://railmadad.indianrailways.gov.in",
+    "irctc_equery_url": "https://equery.irctc.co.in",
+    "irctc_tdr_email": "etickets@irctc.co.in"
+  },
+  "sms_number": "139"
+}

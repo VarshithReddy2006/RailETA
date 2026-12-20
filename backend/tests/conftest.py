@@ -6,6 +6,7 @@ import pytest
 
 from app.api import routes
 from app.api.admin_routes import reset_admin_auth_rate_limit
+from app.api.helpline_routes import reset_helpline_rate_limit
 from app.services.congestion_service import invalidate_congestion_cache
 from app.services.fleet_service import invalidate_fleet_cache
 from app.services.geo_weather_service import invalidate_weather_grid_cache
@@ -33,6 +34,7 @@ def isolate_persistence(monkeypatch: pytest.MonkeyPatch):
     invalidate_congestion_cache()
     invalidate_space_time_cache()
     reset_admin_auth_rate_limit()
+    reset_helpline_rate_limit()
     yield
     routes._REPO_CACHE.clear()
     routes._SNS_CLIENT_CACHE.clear()
@@ -42,3 +44,4 @@ def isolate_persistence(monkeypatch: pytest.MonkeyPatch):
     invalidate_congestion_cache()
     invalidate_space_time_cache()
     reset_admin_auth_rate_limit()
+    reset_helpline_rate_limit()

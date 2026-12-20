@@ -350,3 +350,108 @@ def test_alternatives_fallback_uses_national_schedule_for_non_fixture_station() 
     )
     assert len(alts) >= 1
     assert all("5,197" in a.source_name for a in alts)
+
+
+def test_checkin_reanchors_at_intermediate_station_in_auto_and_live_modes() -> None:
+    from app.api.routes import get_journey_repository
+    from app.main import app
+    from app.schemas import FreshnessStatus, SourceType
+    from tests.test_b6_dynamodb_repo import FakeDynamoTable
+
+    repo = JourneyRepository(table=FakeDynamoTable("raileta-sync-checkin"))
+    app.dependency_overrides[get_journey_repository] = lambda: repo
+    try:
+        client = TestClient(app)
+
+        # Pick a national train outside sample_updates.json with >= 4 stops
+        idx = get_schedule_index()
+        sample = next(
+            t
+            for t in idx.trains
+            if t.train_id not in {"12728", "12302", "12734", "12759", "12740"}
+            and len(t.stops) >= 4
+        )
+        mid_stop = sample.stops[1]
+
+        chk = client.post(
+            f"/v1/trains/{sample.train_id}/checkins",
+            json={"station_code": mid_stop.station_code, "reported_delay_minutes": 22},
+        )
+        assert chk.status_code == 200
+
+        # 1. Auto corridor mode re-anchors at the checked-in intermediate station
+        auto_resp = client.post(
+            "/v1/journeys/plan",
+            json={
+                "train_id": sample.train_id,
+                "origin_station": sample.origin_station,
+                "destination_station": sample.destination_station,
+                "journey_date": "2026-12-21",
+                "apply_corridor_weather": True,
+            },
+        )
+        assert auto_resp.status_code == 200
+        auto_plan = JourneyPlanResponse.model_validate(auto_resp.json())
+        assert mid_stop.station_code in auto_plan.drivers[0].description
+        mid_section = next(s for s in auto_plan.sections if s.station_code == mid_stop.station_code)
+        assert mid_section.predicted_p10 == mid_section.predicted_p50 == mid_section.predicted_p90
+
+        # 2. Explicit LIVE mode uses the fresh GPS-snapped check-in with LIVE provenance
+        live_resp = client.post(
+            "/v1/journeys/plan",
+            json={
+                "train_id": sample.train_id,
+                "origin_station": sample.origin_station,
+                "destination_station": sample.destination_station,
+                "journey_date": "2026-12-21",
+                "scenario": {"mode": "LIVE"},
+            },
+        )
+        assert live_resp.status_code == 200
+        live_plan = JourneyPlanResponse.model_validate(live_resp.json())
+        assert live_plan.source.type == SourceType.LIVE
+        assert live_plan.source.freshness == FreshnessStatus.FRESH
+        assert mid_stop.station_code in live_plan.drivers[0].description
+        live_mid = next(s for s in live_plan.sections if s.station_code == mid_stop.station_code)
+        assert live_mid.delay_minutes_p50 == 22
+        assert live_mid.predicted_p10 == live_mid.predicted_p50 == live_mid.predicted_p90
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_live_schedule_clock_anchor_resolves_mid_journey_and_skips_future() -> None:
+    from datetime import timedelta
+    from app.services.schedule_engine import resolve_live_schedule_anchor
+
+    route = get_route_for_journey("12728", "HYB", "VSKP", date(2026, 12, 21))
+    stops = route["stops"]
+    mid_stop = stops[2]
+    mid_time = mid_stop["scheduled_arrival"]
+
+    # Active at mid_stop + 5 minutes with zero delay -> anchors at mid_stop
+    anchored = resolve_live_schedule_anchor(
+        stops,
+        delay_minutes=0,
+        now_utc=mid_time + timedelta(minutes=5),
+    )
+    assert anchored == mid_stop["station_code"]
+
+    # Future run (before origin departure) -> returns None
+    future = resolve_live_schedule_anchor(
+        stops,
+        delay_minutes=0,
+        now_utc=stops[0]["scheduled_arrival"] - timedelta(hours=2),
+    )
+    assert future is None
+
+
+def test_national_schedule_ml_consistency_audit() -> None:
+    from app.ml.train import audit_national_schedule_fixtures
+
+    audit = audit_national_schedule_fixtures()
+    assert audit["train_count"] >= 5000
+    assert audit["station_count"] >= 7000
+    assert audit["total_sections"] >= 90000
+    metrics = audit["baseline_scheduled_consistency"]
+    assert metrics.mae_p50_minutes == 0.0
+    assert metrics.interval_coverage_p10_p90 == 1.0

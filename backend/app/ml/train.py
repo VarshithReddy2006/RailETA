@@ -401,16 +401,68 @@ def audit_repository_fixtures() -> dict[str, Any]:
     }
 
 
+def audit_national_schedule_fixtures() -> dict[str, Any]:
+    """Verify baseline predictor consistency across all national trains/sections."""
+    from app.services.schedule_engine import get_schedule_index
+
+    idx = get_schedule_index()
+    sanity_rows: list[dict[str, Any]] = []
+    fog_corridor_sections = 0
+
+    for train in idx.trains:
+        stops = train.stops
+        for pos in range(1, len(stops)):
+            prev_stop = stops[pos - 1]
+            curr_stop = stops[pos]
+            sec_rt = max(1.0, float(curr_stop.arr_min - prev_stop.dep_min))
+            is_fog = bool(prev_stop.is_fog_corridor or curr_stop.is_fog_corridor)
+            if is_fog:
+                fog_corridor_sections += 1
+            sanity_rows.append(
+                {
+                    "section_id": f"{train.train_id}_{prev_stop.station_code}_{curr_stop.station_code}",
+                    "from_station": prev_stop.station_code,
+                    "to_station": curr_stop.station_code,
+                    "scheduled_runtime_minutes": sec_rt,
+                    "min_runtime_minutes": max(1.0, round(sec_rt * 0.85, 1)),
+                    "max_runtime_minutes": max(sec_rt * 1.4, sec_rt + 45.0),
+                    "train_type": train.train_type,
+                    "is_disruption_prone": is_fog,
+                    "is_fog_corridor": is_fog,
+                    TARGET_COLUMN: sec_rt,
+                }
+            )
+
+    baseline_national_check = evaluate_baseline_predictions(sanity_rows)
+    return {
+        "station_count": len(idx.stations),
+        "train_count": len(idx.trains),
+        "total_sections": len(sanity_rows),
+        "fog_corridor_sections": fog_corridor_sections,
+        "baseline_scheduled_consistency": baseline_national_check,
+    }
+
+
 if __name__ == "__main__":
     summary = audit_repository_fixtures()
+    national_summary = audit_national_schedule_fixtures()
     print(
         json.dumps(
             {
-                "route_count": summary["route_count"],
-                "total_sections": summary["total_sections"],
-                "disruption_prone_sections": summary["disruption_prone_sections"],
-                "historical_sample_updates": summary["historical_sample_updates"],
-                "baseline_scheduled_consistency": summary["baseline_scheduled_consistency"].__dict__,
+                "canonical_fixtures": {
+                    "route_count": summary["route_count"],
+                    "total_sections": summary["total_sections"],
+                    "disruption_prone_sections": summary["disruption_prone_sections"],
+                    "historical_sample_updates": summary["historical_sample_updates"],
+                    "baseline_scheduled_consistency": summary["baseline_scheduled_consistency"].__dict__,
+                },
+                "national_schedule": {
+                    "station_count": national_summary["station_count"],
+                    "train_count": national_summary["train_count"],
+                    "total_sections": national_summary["total_sections"],
+                    "fog_corridor_sections": national_summary["fog_corridor_sections"],
+                    "baseline_scheduled_consistency": national_summary["baseline_scheduled_consistency"].__dict__,
+                },
                 "active_predictor": "BASELINE",
                 "ml_status": "EXPERIMENTAL_NOT_TRAINED (no empirical multi-journey historical section dataset)",
             },

@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from functools import lru_cache
 import math
-from typing import Any
+from typing import Any, Mapping, Sequence
 
 from app.services.data_provider import (
     IST_OFFSET,
@@ -586,3 +586,44 @@ def find_nearest_station_on_route(
     if best is None or best[2] > max_distance_km:
         return None
     return best
+
+
+def resolve_live_schedule_anchor(
+    stops: Sequence[Mapping[str, Any]],
+    *,
+    delay_minutes: int = 0,
+    now_utc: datetime | None = None,
+) -> str | None:
+    """Return the latest intermediate station passed at ``now_utc`` for an active run.
+
+    Uses the train's scheduled stop timestamps shifted by ``delay_minutes`` so that
+    only journeys currently en-route (between origin and destination) re-anchor
+    downstream propagation; future or already-completed journeys return ``None``.
+    """
+    if len(stops) < 3:
+        return None
+
+    ref_utc = (
+        now_utc.astimezone(timezone.utc)
+        if now_utc is not None
+        else datetime.now(timezone.utc)
+    )
+    effective_sched_now = ref_utc - timedelta(minutes=max(0, int(delay_minutes)))
+
+    first_dep = stops[0].get("scheduled_departure") or stops[0].get("scheduled_arrival")
+    last_arr = stops[-1].get("scheduled_arrival") or stops[-1].get("scheduled_departure")
+    if not isinstance(first_dep, datetime) or not isinstance(last_arr, datetime):
+        return None
+
+    if not (first_dep.astimezone(timezone.utc) <= effective_sched_now < last_arr.astimezone(timezone.utc)):
+        return None
+
+    matched_idx = 0
+    for idx in range(1, len(stops) - 1):
+        stop_arr = stops[idx].get("scheduled_arrival") or stops[idx].get("scheduled_departure")
+        if isinstance(stop_arr, datetime) and stop_arr.astimezone(timezone.utc) <= effective_sched_now:
+            matched_idx = idx
+
+    if matched_idx <= 0:
+        return None
+    return str(stops[matched_idx]["station_code"]).upper()

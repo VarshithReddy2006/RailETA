@@ -1,5 +1,6 @@
 import { Suspense, lazy, useCallback, useEffect, useState } from 'react';
 import { apiClient, hasAdminAccessConfigured, isAdminSwitcherVisible } from './api/client';
+import { HelplineModal } from './components/common/HelplineModal';
 import { Navbar } from './components/common/Navbar';
 import { SetupPage } from './pages/SetupPage';
 
@@ -57,6 +58,7 @@ export default function App() {
   const [isAddTrainOpen, setIsAddTrainOpen] = useState(false);
   const [threatCount, setThreatCount] = useState(0);
   const [focusThreatenedSignal, setFocusThreatenedSignal] = useState(0);
+  const [isHelplineOpen, setIsHelplineOpen] = useState(false);
 
   const showAdminSwitcher = adminAuthRevision >= 0 && isAdminSwitcherVisible();
 
@@ -179,6 +181,7 @@ export default function App() {
           setView('voice');
         }}
         isVoiceActive={view === 'voice' && roleMode === 'passenger'}
+        onOpenHelpline={() => setIsHelplineOpen(true)}
         adminSearchQuery={adminSearchQuery}
         onAdminSearchChange={setAdminSearchQuery}
         onOpenAddTrain={() => setIsAddTrainOpen(true)}
@@ -234,10 +237,20 @@ export default function App() {
               onSubscribeAlert={handleSubscribeAlert}
               onSimulate={handleSimulateJourney}
               onCheckin={handleTrainCheckin}
+              onOpenHelpline={() => setIsHelplineOpen(true)}
             />
           )}
         </Suspense>
       </main>
+
+      <HelplineModal
+        isOpen={isHelplineOpen}
+        onClose={() => setIsHelplineOpen(false)}
+        trainId={journeyData?.train_id}
+        stationCode={journeyData?.destination_station}
+        journeyId={journeyData?.journey_id}
+        riskBand={journeyData?.connection?.risk_band}
+      />
     </div>
   );
 }

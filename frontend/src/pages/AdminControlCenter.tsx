@@ -5,6 +5,7 @@ import {
   AlertTriangle,
   CheckCircle2,
   CloudFog,
+  Headphones,
   KeyRound,
   Loader2,
   Lock,
@@ -27,6 +28,7 @@ import type {
   AdminFleetResponse,
   FleetTrainCreateRequest,
   FleetTrainStatus,
+  HelplineTicketResponse,
   NationalFleetResponse,
   NationalFleetTrainItem,
   PaceStatus,
@@ -87,6 +89,7 @@ export function AdminControlCenter({
 
   const [isSyncingWeather, setIsSyncingWeather] = useState(false);
   const [broadcastBanner, setBroadcastBanner] = useState<string | null>(null);
+  const [helplineTickets, setHelplineTickets] = useState<HelplineTicketResponse[]>([]);
 
   const handleAuthFailure = useCallback(
     (err: unknown): boolean => {
@@ -156,7 +159,7 @@ export function AdminControlCenter({
       setError(null);
       try {
         const simTimeIso = resolveSimTimeIso(timePreset, simOffsetMinutes);
-        const [data, natData] = await Promise.all([
+        const [data, natData, hlpData] = await Promise.all([
           apiClient.getAdminFleet(),
           apiClient.getNationalFleet({
             simTimeIso,
@@ -164,11 +167,13 @@ export function AdminControlCenter({
             search: debouncedSearch || undefined,
             limit: 80,
           }),
+          apiClient.listAdminHelplineRequests().catch(() => ({ status: 'OK' as const, tickets: [] })),
         ]);
         setNeedsAdminKey(false);
         setAuthError(null);
         setFleet(data);
         setNationalFleet(natData);
+        setHelplineTickets(hlpData.tickets);
         onThreatCountChange(natData.summary.threatened_connections_count);
       } catch (err) {
         if (!handleAuthFailure(err)) {
@@ -829,6 +834,89 @@ export function AdminControlCenter({
                       API Gateway · Lambda · DynamoDB · SNS Email Watchdog
                     </div>
                   </div>
+                </div>
+
+                {/* Live Passenger Helpline Queue */}
+                <div className="space-y-2 border-t border-slate-100 pt-3">
+                  <div className="flex items-center justify-between text-xs font-bold text-slate-900">
+                    <span className="inline-flex items-center gap-1.5">
+                      <Headphones className="h-3.5 w-3.5 text-emerald-700" />
+                      Passenger Helpline Queue
+                    </span>
+                    <span className="text-[11px] font-semibold text-slate-500">
+                      {helplineTickets.filter((t) => t.status !== 'RESOLVED').length} open
+                    </span>
+                  </div>
+                  {helplineTickets.length === 0 ? (
+                    <div className="rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-[11px] text-slate-500">
+                      No active helpline callback tickets yet.
+                    </div>
+                  ) : (
+                    <div className="space-y-2 max-h-48 overflow-y-auto pr-1">
+                      {helplineTickets.slice(0, 6).map((tk) => (
+                        <div
+                          key={tk.ticket_id}
+                          className="rounded-xl border border-slate-200 bg-slate-50/70 p-2.5 space-y-1.5 text-[11px]"
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="font-bold text-slate-900">
+                              {tk.ticket_id} · {tk.train_id || 'General'}
+                            </span>
+                            <span
+                              className={`px-2 py-0.5 rounded-full text-[9px] font-bold ${
+                                tk.status === 'RESOLVED'
+                                  ? 'bg-emerald-100 text-emerald-800'
+                                  : tk.status === 'ACKNOWLEDGED'
+                                    ? 'bg-amber-100 text-amber-900'
+                                    : 'bg-red-100 text-red-800'
+                              }`}
+                            >
+                              {tk.status}
+                            </span>
+                          </div>
+                          <div className="text-slate-600">
+                            {tk.category.replace(/_/g, ' ')} · {tk.contact_masked}
+                          </div>
+                          {tk.notes && <div className="text-slate-500 italic">{tk.notes}</div>}
+                          {tk.status !== 'RESOLVED' && (
+                            <div className="flex items-center gap-1.5 pt-0.5">
+                              {tk.status === 'OPEN' && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    void apiClient
+                                      .updateAdminHelplineRequest(tk.ticket_id, {
+                                        status: 'ACKNOWLEDGED',
+                                        operator_note: 'Operator reviewing delay / TDR options.',
+                                      })
+                                      .then(() => void loadFleet(true));
+                                  }}
+                                  className="px-2 py-0.5 rounded bg-amber-500 hover:bg-amber-600 text-white text-[10px] font-bold cursor-pointer"
+                                >
+                                  Acknowledge
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  void apiClient
+                                    .updateAdminHelplineRequest(tk.ticket_id, {
+                                      status: 'RESOLVED',
+                                      operator_note:
+                                        'Assisted via 139/14646 guidance and next-train options.',
+                                    })
+                                    .then(() => void loadFleet(true));
+                                }}
+                                className="px-2 py-0.5 rounded bg-emerald-600 hover:bg-emerald-700 text-white text-[10px] font-bold cursor-pointer"
+                              >
+                                Mark Resolved
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  )}
                 </div>
               </aside>
             )}

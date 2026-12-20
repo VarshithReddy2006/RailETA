@@ -1,5 +1,5 @@
 import { useState, type FormEvent } from 'react';
-import { Bell, Mic, Plus, Search, TrainFront } from 'lucide-react';
+import { Bell, Headphones, Mic, Plus, Search, TrainFront } from 'lucide-react';
 import { apiClient } from '../../api/client';
 
 interface NavbarProps {
@@ -11,6 +11,7 @@ interface NavbarProps {
   showHomeLink?: boolean;
   onOpenVoice: () => void;
   isVoiceActive: boolean;
+  onOpenHelpline: () => void;
   adminSearchQuery: string;
   onAdminSearchChange: (q: string) => void;
   onOpenAddTrain: () => void;
@@ -27,6 +28,7 @@ export function Navbar({
   showHomeLink = false,
   onOpenVoice,
   isVoiceActive,
+  onOpenHelpline,
   adminSearchQuery,
   onAdminSearchChange,
   onOpenAddTrain,
@@ -133,6 +135,15 @@ export function Navbar({
 
             <button
               type="button"
+              onClick={onOpenHelpline}
+              className="px-3 py-1.5 text-xs font-semibold rounded-xl bg-emerald-50 text-emerald-800 border border-emerald-200 hover:bg-emerald-100 inline-flex items-center gap-1.5 cursor-pointer"
+            >
+              <Headphones className="h-3.5 w-3.5" />
+              Helpline 139
+            </button>
+
+            <button
+              type="button"
               onClick={onOpenAddTrain}
               className="px-3 py-1.5 sm:px-3.5 sm:py-2 text-xs font-semibold rounded-xl bg-slate-900 hover:bg-slate-800 text-white inline-flex items-center gap-1.5 transition-colors cursor-pointer"
             >
@@ -155,6 +166,15 @@ export function Navbar({
               <Mic className="h-3.5 w-3.5" />
               <span className="sm:hidden">Voice</span>
               <span className="hidden sm:inline">Voice Assistant</span>
+            </button>
+            <button
+              type="button"
+              onClick={onOpenHelpline}
+              className="px-2.5 sm:px-3 py-1.5 text-xs font-semibold rounded-lg bg-emerald-50 text-emerald-800 border border-emerald-200 hover:bg-emerald-100 inline-flex items-center gap-1.5 transition-colors cursor-pointer shrink-0"
+            >
+              <Headphones className="h-3.5 w-3.5" />
+              <span className="sm:hidden">139</span>
+              <span className="hidden sm:inline">Helpline 139</span>
             </button>
             <form onSubmit={handleLookup} className="flex items-center gap-1.5 flex-1 sm:flex-initial min-w-0">
               <div className="relative flex-1 sm:flex-initial min-w-0">
