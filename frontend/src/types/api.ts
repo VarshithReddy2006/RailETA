@@ -70,6 +70,12 @@ export interface StationPropagation {
   lat?: number;
   lng?: number;
   is_major_stop?: boolean;
+  crossing_time_ist?: string | null;
+  visibility_km?: number | null;
+  temperature_c?: number | null;
+  humidity_pct?: number | null;
+  fog_level?: 'CLEAR' | 'MIST_RISK' | 'DENSE_FOG' | null;
+  fog_label?: string | null;
 }
 
 export interface ConnectionAssessment {
@@ -112,7 +118,7 @@ export interface JourneyPlanResponse {
   drivers: ExplanationDriver[];
   method: PredictionMethod;
   model_version: string;
-  scenario_source?: 'DEFAULT' | 'ADMIN_BROADCAST' | 'USER';
+  scenario_source?: 'DEFAULT' | 'ADMIN_BROADCAST' | 'GEO_WEATHER' | 'USER';
   warnings: string[];
 }
 
@@ -240,4 +246,179 @@ export interface AdminFleetResponse {
   weather: AdminWeatherConfig;
   summary: AdminFleetSummary;
   trains: FleetTrainStatus[];
+}
+
+export interface HourlyScheduleBucket {
+  hour: number;
+  label: string;
+  departing_count: number;
+  active_en_route_count: number;
+}
+
+export interface WeatherZoneItem {
+  zone_id: string;
+  zone_name: string;
+  region: string;
+  lat: number;
+  lng: number;
+  preset_id: ScenarioPresetId;
+  visibility_km: number;
+  temperature_c: number;
+  weather_code: number;
+  precipitation_mm: number;
+  disruption_factor: number;
+  delay_bias_minutes: number;
+  summary: string;
+}
+
+export interface WeatherGridResponse {
+  status: 'OK';
+  source: string;
+  synced_at: string;
+  zones: WeatherZoneItem[];
+}
+
+export interface CongestionHotspotItem {
+  section_key: string;
+  from_station: string;
+  to_station: string;
+  from_name: string;
+  to_name: string;
+  midpoint_lat: number;
+  midpoint_lng: number;
+  overlapping_trains: number;
+  train_ids: string[];
+  min_headway_minutes: number;
+  cascade_delay_minutes: number;
+  severity: 'MODERATE' | 'SEVERE';
+  weather_summary: string;
+}
+
+export interface LifecycleEventItem {
+  train_id: string;
+  train_name: string;
+  station_code: string;
+  time_hhmm: string;
+  event: 'SPAWNED' | 'COMPLETED';
+}
+
+export interface NationalFleetTrainItem {
+  train_id: string;
+  train_name: string;
+  train_type: string;
+  days_mask: string;
+  days_label: string;
+  origin_station: string;
+  destination_station: string;
+  route_label: string;
+  current_lat: number;
+  current_lng: number;
+  current_station_code: string;
+  current_station_name: string;
+  next_station_code: string;
+  next_station_name: string;
+  current_segment: string;
+  progress_pct: number;
+  speed_kmh: number;
+  scheduled_speed_kmh: number;
+  pace_status: PaceStatus;
+  delay_minutes_p50: number;
+  eta_next_stop_min: number;
+  geo_weather_summary: string;
+  geo_weather_preset: ScenarioPresetId;
+  headway_gap_minutes: number | null;
+  congestion_severity: 'NONE' | 'MODERATE' | 'SEVERE';
+  risk_band: RiskBand;
+  has_live_checkin: boolean;
+  checkin_station_code?: string | null;
+  is_newly_departed?: boolean;
+  is_custom?: boolean;
+  scheduled_departure_hhmm?: string;
+  scheduled_arrival_hhmm?: string;
+}
+
+export interface NationalFleetSummary {
+  total_timetable_trains: number;
+  scheduled_today_count: number;
+  active_now_count: number;
+  departing_this_hour: number;
+  shown_trains_count: number;
+  moving_slow_count: number;
+  congestion_hotspots_count: number;
+  threatened_connections_count: number;
+  active_checkin_count: number;
+  newly_departed_count?: number;
+  recently_completed_count?: number;
+}
+
+export interface NationalFleetResponse {
+  status: 'OK';
+  source_type: 'SCHEDULE_GEO_SIMULATION';
+  weather_mode: 'LIVE_GRID' | 'ADMIN_OVERRIDE';
+  reference_time_ist: string;
+  weekday: string;
+  summary: NationalFleetSummary;
+  hourly_buckets: HourlyScheduleBucket[];
+  weather_grid: WeatherGridResponse;
+  congestion_hotspots: CongestionHotspotItem[];
+  lifecycle_events?: LifecycleEventItem[];
+  trains: NationalFleetTrainItem[];
+}
+
+export interface TrainCheckinRequest {
+  station_code?: string;
+  lat?: number;
+  lng?: number;
+  reported_delay_minutes: number;
+  observed_at?: string;
+}
+
+export interface TrainCheckinResponse {
+  status: 'RECORDED';
+  train_id: string;
+  snapped_station_code: string;
+  snapped_station_name: string;
+  snap_distance_km: number;
+  reported_delay_minutes: number;
+  observed_at: string;
+  zone_weather_summary: string;
+  privacy_note: string;
+}
+
+export interface JourneyCompareRequest {
+  origin_station: string;
+  destination_station: string;
+  journey_date: string;
+  limit?: number;
+}
+
+export interface TrainFogOption {
+  train_id: string;
+  train_name: string;
+  train_type: string;
+  origin_station: string;
+  destination_station: string;
+  departure_hhmm: string;
+  arrival_hhmm: string;
+  days_label: string;
+  runs_on_date: boolean;
+  fog_exposure_score: number;
+  min_visibility_km: number;
+  peak_fog_station: string;
+  peak_fog_station_name: string;
+  peak_fog_time_hhmm: string;
+  peak_fog_summary: string;
+  fog_risk_label: 'LOW FOG EXPOSURE' | 'MORNING/NIGHT MIST' | 'DENSE FOG RISK';
+  recommended_delay_minutes: number;
+  weather_source: string;
+  is_best_pick: boolean;
+}
+
+export interface JourneyCompareResponse {
+  status: 'OK';
+  origin_station: string;
+  destination_station: string;
+  journey_date: string;
+  trains: TrainFogOption[];
+  note: string;
 }

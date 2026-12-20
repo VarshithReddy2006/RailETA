@@ -73,6 +73,52 @@ def _resolve_retrieved_at_utc(item: Mapping[str, Any], fallback_now: datetime) -
     return _ensure_utc(dt, "retrieved_at")
 
 
+def _national_schedule_candidates(clean_station: str) -> list[dict[str, Any]]:
+    """Build catchable onward candidates from the 5,197-train India index when no static fixture exists."""
+    from app.services.schedule_engine import get_schedule_index
+
+    idx = get_schedule_index()
+    hub_groups: tuple[tuple[str, ...], ...] = (
+        ("HYB", "SC", "KCG", "LPI"),
+        ("VSG", "MAO", "KRMI", "THVM"),
+        ("NDLS", "DLI", "NZM", "ANVT", "DEE"),
+        ("CSMT", "LTT", "DR", "BCT", "MMCT", "BDTS", "PNVL"),
+        ("MAS", "MS", "TBM"),
+        ("HWH", "SDAH", "KOAA", "SHM"),
+        ("SBC", "YPR", "SMVB", "KJM", "BNC"),
+    )
+    station_codes = {clean_station}
+    for group in hub_groups:
+        if clean_station in group:
+            station_codes = set(group)
+            break
+
+    generated: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    for train in idx.trains:
+        for st in train.stops[:-1]:
+            if st.station_code not in station_codes:
+                continue
+            if train.train_id in seen_ids:
+                break
+            seen_ids.add(train.train_id)
+            dep_hhmm = st.dep_hhmm or st.arr_hhmm or "08:00"
+            rem_duration = max(45, train.stops[-1].arr_min - st.dep_min)
+            generated.append(
+                {
+                    "train_id": train.train_id,
+                    "train_name": train.train_name,
+                    "departure_hhmm": dep_hhmm,
+                    "duration_minutes": min(rem_duration, 1800),
+                    "source_name": "Indian Railways 5,197-Train Schedule",
+                }
+            )
+            break
+        if len(generated) >= 30:
+            break
+    return generated
+
+
 def get_alternatives(
     arrival: ArrivalQuantiles,
     destination_station: str,
@@ -113,7 +159,11 @@ def get_alternatives(
         raw_candidates = list(alternatives_override)
     else:
         fixture = load_alternatives_fixture()
-        raw_candidates = list(fixture.get("alternatives_by_station", {}).get(clean_station, []))
+        by_station = fixture.get("alternatives_by_station", {})
+        if clean_station in by_station:
+            raw_candidates = list(by_station[clean_station])
+        else:
+            raw_candidates = _national_schedule_candidates(clean_station)
 
     excluded = exclude_train_id.strip().upper() if exclude_train_id else None
     arrival_p50_utc = arrival.p50.astimezone(timezone.utc)

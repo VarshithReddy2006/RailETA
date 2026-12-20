@@ -5,10 +5,12 @@ import type {
   JourneyPlanResponse,
 } from '../types/api';
 import { ContextBar } from '../components/dashboard/ContextBar';
+import { CrossingWeatherStrip } from '../components/dashboard/CrossingWeatherStrip';
 import { StaleBanner } from '../components/dashboard/StaleBanner';
 import { SimpleArrivalCard } from '../components/dashboard/SimpleArrivalCard';
 import { ConnectionAssessmentCard } from '../components/dashboard/ConnectionAssessmentCard';
 import { AlternativesCard } from '../components/dashboard/AlternativesCard';
+import { AlertSubscriptionCard } from '../components/dashboard/AlertSubscriptionCard';
 import { LiveCorridorMap } from '../components/dashboard/LiveCorridorMap';
 import { DetailsDrawer } from '../components/dashboard/DetailsDrawer';
 
@@ -94,14 +96,16 @@ export function DashboardPage({
       )}
 
       <ContextBar data={data} />
+      <CrossingWeatherStrip sections={data.sections} />
       <StaleBanner source={data.source} />
 
-      {/* Read-Only Passenger View: Requirements/Verdict (Left) + Live Route Map (Right) */}
+      {/* Read-Only Passenger View: Arrival + Connection + AWS Alerts (Left) + Fog Route Map (Right) */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-stretch">
         <div className="lg:col-span-5 space-y-4 flex flex-col">
           <SimpleArrivalCard data={data} />
           <ConnectionAssessmentCard connection={data.connection} />
           <AlternativesCard alternatives={data.alternatives} />
+          <AlertSubscriptionCard onSubscribe={onSubscribeAlert} />
         </div>
 
         <div className="lg:col-span-7 flex flex-col">
@@ -109,8 +113,8 @@ export function DashboardPage({
         </div>
       </div>
 
-      {/* Collapsible Details, Timetable & AWS Email Alerts (Read-only + Opt-in Alerts) */}
-      <DetailsDrawer data={data} onSubscribeAlert={onSubscribeAlert} />
+      {/* Collapsible Station Crossing Timetable & Delay Drivers */}
+      <DetailsDrawer data={data} />
     </div>
   );
 }

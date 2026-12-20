@@ -116,8 +116,8 @@ export function SelectedTrainInspector({
         <p className="text-[11px] text-slate-500 flex items-center gap-1">
           <CloudFog className="h-3.5 w-3.5 text-amber-600 shrink-0" />
           {train.speed_delta_pct < 0
-            ? `${train.speed_delta_pct}% pace due to ${weather.visibility_km.toFixed(1)} km visibility`
-            : 'Running at scheduled corridor speed'}
+            ? `${train.speed_delta_pct}% pace (${train.drivers[0]?.impact_label ?? `${weather.visibility_km.toFixed(1)} km vis`})`
+            : `Running at scheduled speed (${train.drivers[0]?.impact_label ?? 'Clear'})`}
         </p>
       </div>
 

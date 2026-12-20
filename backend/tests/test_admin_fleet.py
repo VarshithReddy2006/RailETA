@@ -487,9 +487,18 @@ def test_custom_train_validation_and_unknown_station_422() -> None:
     assert unknown.json()["error"]["code"] == "INVALID_CUSTOM_TRAIN"
 
 
-def test_custom_train_connection_cutoff_and_demo_flag() -> None:
+def test_custom_train_connection_cutoff_and_demo_flag(monkeypatch: pytest.MonkeyPatch) -> None:
+    from datetime import datetime as real_datetime, timezone
+
+    class _FixedDatetime(real_datetime):
+        @classmethod
+        def now(cls, tz=None):
+            fixed = real_datetime(2026, 12, 20, 14, 0, tzinfo=timezone.utc)  # 19:30 IST
+            return fixed.astimezone(tz) if tz is not None else fixed.replace(tzinfo=None)
+
+    monkeypatch.setattr("app.services.fleet_service.datetime", _FixedDatetime)
     repo = _repo()
-    # Early cutoff triggers HIGH_RISK / AT_RISK depending on simulated arrival
+    # Early cutoff (08:05 IST < 19:30 IST) triggers +365-day demo shift + HIGH_RISK
     early_fleet = add_custom_fleet_train(
         repo,
         FleetTrainCreateRequest(

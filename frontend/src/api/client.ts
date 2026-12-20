@@ -7,10 +7,17 @@ import type {
   AlertSubscriptionResponse,
   ErrorEnvelope,
   FleetTrainCreateRequest,
+  FleetTrainStatus,
   HealthResponse,
+  JourneyCompareRequest,
+  JourneyCompareResponse,
   JourneyPlanRequest,
   JourneyPlanResponse,
+  NationalFleetResponse,
   SimulateRequest,
+  TrainCheckinRequest,
+  TrainCheckinResponse,
+  WeatherGridResponse,
 } from '../types/api';
 
 const USE_MOCK = import.meta.env.VITE_USE_MOCK !== 'false';
@@ -100,6 +107,9 @@ async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
 
 export const apiClient = {
   isMockMode: USE_MOCK,
+  isLocalBackend:
+    !USE_MOCK &&
+    (API_BASE_URL.includes('localhost') || API_BASE_URL.includes('127.0.0.1')),
   isAdminFlagEnabled: ENABLE_ADMIN_FLAG,
 
   async health(): Promise<HealthResponse> {
@@ -184,5 +194,64 @@ export const apiClient = {
       `/v1/admin/fleet/trains/${encodeURIComponent(trainId)}`,
       { method: 'DELETE' }
     );
+  },
+
+  async getNationalFleet(params?: {
+    simTimeIso?: string;
+    weatherMode?: 'LIVE_GRID' | 'ADMIN_OVERRIDE';
+    trainType?: string;
+    search?: string;
+    limit?: number;
+  }): Promise<NationalFleetResponse> {
+    if (USE_MOCK) return mockApi.getNationalFleet(params);
+    const qs = new URLSearchParams();
+    if (params?.simTimeIso) qs.set('sim_time_iso', params.simTimeIso);
+    if (params?.weatherMode) qs.set('weather_mode', params.weatherMode);
+    if (params?.trainType) qs.set('train_type', params.trainType);
+    if (params?.search) qs.set('search', params.search);
+    if (params?.limit) qs.set('limit', String(params.limit));
+    const q = qs.toString();
+    return requestJson<NationalFleetResponse>(`/v1/admin/fleet/national${q ? `?${q}` : ''}`);
+  },
+
+  async getNationalTrainDetail(
+    trainId: string,
+    params?: { simTimeIso?: string; weatherMode?: 'LIVE_GRID' | 'ADMIN_OVERRIDE' }
+  ): Promise<FleetTrainStatus> {
+    if (USE_MOCK) return mockApi.getNationalTrainDetail(trainId, params);
+    const qs = new URLSearchParams();
+    if (params?.simTimeIso) qs.set('sim_time_iso', params.simTimeIso);
+    if (params?.weatherMode) qs.set('weather_mode', params.weatherMode);
+    const q = qs.toString();
+    return requestJson<FleetTrainStatus>(
+      `/v1/admin/fleet/national/${encodeURIComponent(trainId)}${q ? `?${q}` : ''}`
+    );
+  },
+
+  async syncWeatherGrid(): Promise<WeatherGridResponse> {
+    if (USE_MOCK) return mockApi.syncWeatherGrid();
+    return requestJson<WeatherGridResponse>('/v1/admin/weather/sync-grid', { method: 'POST' });
+  },
+
+  async submitTrainCheckin(
+    trainId: string,
+    payload: TrainCheckinRequest
+  ): Promise<TrainCheckinResponse> {
+    if (USE_MOCK) return mockApi.submitTrainCheckin(trainId, payload);
+    return requestJson<TrainCheckinResponse>(
+      `/v1/trains/${encodeURIComponent(trainId)}/checkins`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }
+    );
+  },
+
+  async compareCorridorTrains(payload: JourneyCompareRequest): Promise<JourneyCompareResponse> {
+    if (USE_MOCK) return mockApi.compareCorridorTrains(payload);
+    return requestJson<JourneyCompareResponse>('/v1/journeys/compare', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
   },
 };

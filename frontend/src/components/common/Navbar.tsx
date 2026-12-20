@@ -55,10 +55,12 @@ export function Navbar({
             <span className="text-lg font-bold tracking-tight text-slate-900">RailETA</span>
             <span className="text-[11px] font-bold px-2.5 py-0.5 rounded-full bg-amber-50 text-amber-800 border border-amber-200">
               {roleMode === 'admin'
-                ? 'SIMULATED FLEET'
+                ? 'OPEN-METEO LIVE GRID'
                 : apiClient.isMockMode
                   ? 'Simulated Demo'
-                  : 'Live AWS'}
+                  : apiClient.isLocalBackend
+                    ? 'Local Backend'
+                    : 'Live AWS'}
             </span>
           </div>
         </button>

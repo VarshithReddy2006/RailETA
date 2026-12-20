@@ -1,5 +1,14 @@
 import { useEffect, useMemo, useState, type FormEvent } from 'react';
-import { AlertCircle, ArrowRight, Clock, Loader2, ShieldCheck, Train } from 'lucide-react';
+import {
+  AlertCircle,
+  ArrowRight,
+  Clock,
+  CloudFog,
+  Loader2,
+  ShieldCheck,
+  Sparkles,
+  Train,
+} from 'lucide-react';
 import { apiClient } from '../api/client';
 import { StationPicker } from '../components/common/StationPicker';
 import {
@@ -7,29 +16,32 @@ import {
   loadIndiaRailData,
   type IndiaRailDataset,
 } from '../data/indiaRailData';
-import type { JourneyPlanRequest, ScenarioInput } from '../types/api';
+import type { JourneyPlanRequest, TrainFogOption } from '../types/api';
 
 interface SetupPageProps {
-  activeScenario?: ScenarioInput;
   onSubmit: (payload: JourneyPlanRequest) => Promise<void>;
   isLoading: boolean;
   errorMessage: string | null;
 }
 
-const LIVE_BACKEND_TRAINS = new Set(['12728', 'DEMO-101', '12302', '12740', '12734', '12759']);
-
 const POPULAR_ROUTES = [
-  { label: 'HYB → VSKP (12728)', from: 'HYB', to: 'VSKP', train: '12728', liveSupported: true },
-  { label: 'SC → TPTY (Tirupati)', from: 'SC', to: 'TPTY', train: '12734', liveSupported: true },
-  { label: 'NDLS → HWH (12302)', from: 'NDLS', to: 'HWH', train: '12302', liveSupported: true },
-  { label: 'MAS → HYB (12759)', from: 'MAS', to: 'HYB', train: '12759', liveSupported: true },
-  { label: 'HYB → VSG (Goa · Demo)', from: 'KCG', to: 'VSG', train: '17603-Slip2', liveSupported: false },
+  { label: 'HYB → VSKP (12728)', from: 'HYB', to: 'VSKP', train: '12728' },
+  { label: 'SBC → HYB (South Mist)', from: 'SBC', to: 'HYB', train: '12786' },
+  { label: 'SC → TPTY (Tirupati)', from: 'SC', to: 'TPTY', train: '12734' },
+  { label: 'NDLS → HWH (12302)', from: 'NDLS', to: 'HWH', train: '12302' },
+  { label: 'MAS → HYB (12759)', from: 'MAS', to: 'HYB', train: '12759' },
+  { label: 'KCG → VSG (Goa)', from: 'KCG', to: 'VSG', train: '17603' },
 ];
 
-export function SetupPage({ activeScenario, onSubmit, isLoading, errorMessage }: SetupPageProps) {
+function getTodayIstDate(): string {
+  const ist = new Date(Date.now() + 330 * 60_000);
+  return ist.toISOString().slice(0, 10);
+}
+
+export function SetupPage({ onSubmit, isLoading, errorMessage }: SetupPageProps) {
   const [dataset, setDataset] = useState<IndiaRailDataset | null>(null);
   const [trainId, setTrainId] = useState('12728');
-  const [journeyDate, setJourneyDate] = useState('2026-12-18');
+  const [journeyDate, setJourneyDate] = useState(() => getTodayIstDate());
   const [origin, setOrigin] = useState('HYB');
   const [destination, setDestination] = useState('VSKP');
 
@@ -38,6 +50,8 @@ export function SetupPage({ activeScenario, onSubmit, isLoading, errorMessage }:
   const [minTransferMinutes, setMinTransferMinutes] = useState('25');
 
   const [validationError, setValidationError] = useState<string | null>(null);
+  const [fogComparison, setFogComparison] = useState<TrainFogOption[]>([]);
+  const [isComparing, setIsComparing] = useState(false);
 
   useEffect(() => {
     void loadIndiaRailData()
@@ -46,6 +60,41 @@ export function SetupPage({ activeScenario, onSubmit, isLoading, errorMessage }:
         // Ignore if dataset unavailable
       });
   }, []);
+
+  useEffect(() => {
+    const cleanOrig = origin.trim().toUpperCase();
+    const cleanDest = destination.trim().toUpperCase();
+    if (!cleanOrig || !cleanDest || cleanOrig === cleanDest || !journeyDate) {
+      setFogComparison([]);
+      return;
+    }
+
+    let cancelled = false;
+    setIsComparing(true);
+    const timer = window.setTimeout(() => {
+      void apiClient
+        .compareCorridorTrains({
+          origin_station: cleanOrig,
+          destination_station: cleanDest,
+          journey_date: journeyDate,
+          limit: 6,
+        })
+        .then((res) => {
+          if (!cancelled) setFogComparison(res.trains);
+        })
+        .catch(() => {
+          if (!cancelled) setFogComparison([]);
+        })
+        .finally(() => {
+          if (!cancelled) setIsComparing(false);
+        });
+    }, 220);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [origin, destination, journeyDate]);
 
   const corridorTrains = useMemo(() => {
     if (!dataset || !origin || !destination) return [];
@@ -147,7 +196,7 @@ export function SetupPage({ activeScenario, onSubmit, isLoading, errorMessage }:
       destination_station: resolvedDest,
       journey_date: journeyDate,
       connection: connectionPayload,
-      ...(activeScenario ? { scenario: activeScenario } : { apply_corridor_weather: true }),
+      apply_corridor_weather: true,
     });
   };
 
@@ -170,7 +219,7 @@ export function SetupPage({ activeScenario, onSubmit, isLoading, errorMessage }:
       {/* Quick Sample India Corridors */}
       <div className="flex flex-wrap items-center justify-center gap-2 mb-5">
         <span className="text-xs text-slate-500">Try a route:</span>
-        {POPULAR_ROUTES.filter((r) => apiClient.isMockMode || r.liveSupported).map((r) => (
+        {POPULAR_ROUTES.map((r) => (
           <button
             key={r.label}
             type="button"
@@ -253,17 +302,92 @@ export function SetupPage({ activeScenario, onSubmit, isLoading, errorMessage }:
           </div>
         </div>
 
-        {/* Matching Real Trains on Selected Route (including sister city terminals) */}
-        {corridorTrains.length > 0 && (
-          <div className="space-y-1.5">
-            <div className="text-xs font-medium text-slate-500">
-              Real trains serving {origin} → {destination} (including city terminals):
+        {/* Recommended Trains by Forecasted Route Fog (Open-Meteo Crossing Hours) */}
+        <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-4 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <div className="text-xs font-bold text-slate-900 flex items-center gap-1.5">
+                <CloudFog className="h-3.5 w-3.5 text-amber-600" />
+                Recommended Trains by Forecasted Route Fog ({origin} → {destination})
+              </div>
+              <p className="text-[11px] text-slate-500">
+                Ranked lowest-to-highest fog risk across each train&apos;s exact crossing hours
+              </p>
             </div>
+            {isComparing && (
+              <span className="inline-flex items-center gap-1 text-[11px] font-medium text-slate-600">
+                <Loader2 className="h-3 w-3 animate-spin" />
+                Scanning Open-Meteo...
+              </span>
+            )}
+          </div>
+
+          {fogComparison.length > 0 ? (
+            <div className="space-y-2">
+              {fogComparison.map((opt) => {
+                const isSelected = trainId.trim().toUpperCase() === opt.train_id.toUpperCase();
+                const isDense = opt.fog_risk_label === 'DENSE FOG RISK';
+                const isMist = opt.fog_risk_label === 'MORNING/NIGHT MIST';
+                return (
+                  <button
+                    key={`${opt.train_id}-${opt.origin_station}-${opt.destination_station}`}
+                    type="button"
+                    onClick={() => {
+                      setTrainId(opt.train_id);
+                      setOrigin(opt.origin_station);
+                      setDestination(opt.destination_station);
+                    }}
+                    className={`w-full text-left rounded-xl border p-3 transition-colors cursor-pointer flex flex-col sm:flex-row sm:items-center justify-between gap-2 ${
+                      isSelected
+                        ? 'bg-white border-slate-900 ring-2 ring-slate-900/15'
+                        : 'bg-white border-slate-200 hover:border-slate-300'
+                    }`}
+                  >
+                    <div className="space-y-1 min-w-0">
+                      <div className="flex flex-wrap items-center gap-2">
+                        {opt.is_best_pick && (
+                          <span className="inline-flex items-center gap-1 text-[10px] font-extrabold px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 border border-emerald-200">
+                            <Sparkles className="h-2.5 w-2.5" />
+                            BEST LOW-FOG PICK
+                          </span>
+                        )}
+                        <span className="text-xs font-bold text-slate-900">
+                          {opt.train_id} · {opt.train_name}
+                        </span>
+                        <span className="text-[11px] text-slate-500 tabular-nums">
+                          {opt.origin_station} {opt.departure_hhmm} → {opt.destination_station}{' '}
+                          {opt.arrival_hhmm}
+                        </span>
+                      </div>
+                      <div className="text-[11px] text-slate-600">
+                        Peak risk: <strong>{opt.peak_fog_station_name} ({opt.peak_fog_station})</strong>{' '}
+                        at {opt.peak_fog_time_hhmm} IST · {opt.peak_fog_summary} ·{' '}
+                        <span className="text-slate-500">{opt.days_label}</span>
+                      </div>
+                    </div>
+
+                    <div className="flex items-center gap-2 shrink-0">
+                      <span
+                        className={`text-[10px] font-bold px-2.5 py-1 rounded-full border ${
+                          isDense
+                            ? 'bg-red-50 text-red-700 border-red-200'
+                            : isMist
+                              ? 'bg-amber-50 text-amber-800 border-amber-200'
+                              : 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                        }`}
+                      >
+                        {opt.fog_risk_label}
+                      </span>
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          ) : corridorTrains.length > 0 ? (
             <div className="flex flex-wrap gap-1.5">
               {corridorTrains.map(({ train, fromStopIdx, toStopIdx }) => {
                 const startCode = dataset?.stations[train.stops[fromStopIdx][0]]?.c ?? origin;
                 const endCode = dataset?.stations[train.stops[toStopIdx][0]]?.c ?? destination;
-                const isLiveSupported = LIVE_BACKEND_TRAINS.has(train.num.toUpperCase());
                 return (
                   <button
                     key={train.num}
@@ -278,17 +402,16 @@ export function SetupPage({ activeScenario, onSubmit, isLoading, errorMessage }:
                     className={`px-2.5 py-1 rounded-lg text-[11px] font-medium border transition-colors cursor-pointer ${
                       trainId.trim().toUpperCase() === train.num.toUpperCase()
                         ? 'bg-slate-900 text-white border-slate-900'
-                        : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
+                        : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-100'
                     }`}
                   >
                     {train.num} · {train.name} ({startCode}→{endCode})
-                    {!apiClient.isMockMode && isLiveSupported ? ' · AWS Live' : ''}
                   </button>
                 );
               })}
             </div>
-          </div>
-        )}
+          ) : null}
+        </div>
 
         {/* Simple Connecting Train Toggle */}
         <div className="rounded-xl border border-slate-200 bg-slate-50/80 p-4 space-y-3.5">
