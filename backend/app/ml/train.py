@@ -401,16 +401,69 @@ def audit_repository_fixtures() -> dict[str, Any]:
     }
 
 
+def audit_national_schedule_fixtures() -> dict[str, Any]:
+    """Audit structural invariants across all national trains, stops, and fog flags."""
+    from app.services.schedule_engine import get_schedule_index
+
+    idx = get_schedule_index()
+    total_sections = 0
+    zero_or_negative_sections = 0
+    non_ascending_stop_times = 0
+    invalid_days_mask_trains = 0
+    fog_corridor_stops = 0
+    fog_corridor_sections = 0
+    total_stops = 0
+
+    for train in idx.trains:
+        if len(train.days_mask) != 7 or any(ch not in "01" for ch in train.days_mask):
+            invalid_days_mask_trains += 1
+        stops = train.stops
+        total_stops += len(stops)
+        for st in stops:
+            if st.arr_min > st.dep_min:
+                non_ascending_stop_times += 1
+            if st.is_fog_corridor:
+                fog_corridor_stops += 1
+
+        for pos in range(1, len(stops)):
+            prev_stop = stops[pos - 1]
+            curr_stop = stops[pos]
+            total_sections += 1
+            sec_rt = curr_stop.arr_min - prev_stop.dep_min
+            if curr_stop.arr_min < prev_stop.dep_min:
+                non_ascending_stop_times += 1
+            if sec_rt <= 0:
+                zero_or_negative_sections += 1
+            if prev_stop.is_fog_corridor or curr_stop.is_fog_corridor:
+                fog_corridor_sections += 1
+
+    return {
+        "station_count": len(idx.stations),
+        "train_count": len(idx.trains),
+        "total_stops": total_stops,
+        "total_sections": total_sections,
+        "zero_or_negative_sections": zero_or_negative_sections,
+        "non_ascending_stop_times": non_ascending_stop_times,
+        "invalid_days_mask_trains": invalid_days_mask_trains,
+        "fog_corridor_stops": fog_corridor_stops,
+        "fog_corridor_sections": fog_corridor_sections,
+    }
+
+
 if __name__ == "__main__":
     summary = audit_repository_fixtures()
+    national_summary = audit_national_schedule_fixtures()
     print(
         json.dumps(
             {
-                "route_count": summary["route_count"],
-                "total_sections": summary["total_sections"],
-                "disruption_prone_sections": summary["disruption_prone_sections"],
-                "historical_sample_updates": summary["historical_sample_updates"],
-                "baseline_scheduled_consistency": summary["baseline_scheduled_consistency"].__dict__,
+                "canonical_fixtures": {
+                    "route_count": summary["route_count"],
+                    "total_sections": summary["total_sections"],
+                    "disruption_prone_sections": summary["disruption_prone_sections"],
+                    "historical_sample_updates": summary["historical_sample_updates"],
+                    "baseline_scheduled_consistency": summary["baseline_scheduled_consistency"].__dict__,
+                },
+                "national_schedule_invariants": national_summary,
                 "active_predictor": "BASELINE",
                 "ml_status": "EXPERIMENTAL_NOT_TRAINED (no empirical multi-journey historical section dataset)",
             },

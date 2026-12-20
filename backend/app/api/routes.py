@@ -3,15 +3,18 @@
 from __future__ import annotations
 
 from datetime import date, datetime, timezone
+import hashlib
+import hmac
 import logging
 import os
+import statistics
 from typing import Annotated, Any, Callable, Literal
 import importlib.util
 import uuid
 
 import boto3
 from botocore.exceptions import BotoCoreError, ClientError
-from fastapi import APIRouter, Depends, HTTPException, Path, Query
+from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request
 from pydantic import ValidationError
 
 from app.db import JourneyRepository, mask_email
@@ -23,11 +26,13 @@ from app.schemas import (
     CanonicalUpdate,
     ConnectionAssessment,
     ConnectionInput,
+    FreshnessStatus,
     JourneyPlanRequest,
     JourneyPlanResponse,
     ScenarioPresetId,
     SimulateRequest,
     SourceProvenance,
+    SourceType,
     TrainUpdatesResponse,
     TransferConfigResponse,
 )
@@ -52,10 +57,16 @@ from app.services import (
     propagate_route,
 )
 from app.services.congestion_service import get_route_fog_congestion_cascade
-from app.services.data_provider import TimestampOrderError, load_sample_updates
+from app.services.data_provider import (
+    TimestampOrderError,
+    compute_source_provenance,
+    load_sample_updates,
+    normalize_update,
+)
 from app.services.fleet_service import get_active_weather_with_source, resolve_custom_fleet_route
 from app.services.geo_weather_service import resolve_route_geo_weather
-from app.services.space_time_weather import evaluate_route_crossing_weather
+from app.services.schedule_engine import resolve_live_schedule_anchor
+from app.services.space_time_weather import RouteSpaceTimeEvaluation, evaluate_route_crossing_weather
 
 router = APIRouter()
 logger = logging.getLogger("raileta")
@@ -189,6 +200,167 @@ def _load_updates_for_route(
         )
 
 
+def _apply_crossing_weather_to_route(
+    route: dict[str, Any],
+    st_eval: RouteSpaceTimeEvaluation,
+) -> dict[str, Any]:
+    """Sync live crossing-hour fog flags into route stops/sections for ML propagation."""
+    fog_by_code = {c.station_code.upper(): c.fog_level != "CLEAR" for c in st_eval.per_stop}
+    updated_stops = [
+        {
+            **stop,
+            "is_fog_corridor": fog_by_code.get(
+                str(stop.get("station_code", "")).upper(),
+                bool(stop.get("is_fog_corridor", False)),
+            ),
+        }
+        for stop in route.get("stops", [])
+    ]
+    updated_sections = []
+    for sec in route.get("sections", []):
+        from_fog = fog_by_code.get(str(sec.get("from_station", "")).upper(), False)
+        to_fog = fog_by_code.get(str(sec.get("to_station", "")).upper(), False)
+        updated_sections.append(
+            {
+                **sec,
+                "is_fog_corridor": bool(from_fog or to_fog),
+            }
+        )
+    return {
+        **route,
+        "stops": updated_stops,
+        "sections": updated_sections,
+    }
+
+
+_SINGLE_REPORT_DELAY_CAP_MIN = 120
+_UNKNOWN_REPORTER = "unknown"
+_DEFAULT_REPORTER_SALT = "raileta-checkin-reporter-v1"
+
+
+def reporter_fingerprint(client_ip: str) -> str:
+    """Return a keyed, truncated hash of the caller IP so check-ins can be de-duplicated per reporter.
+
+    The raw IP is never stored. ``CHECKIN_REPORTER_SALT`` should be set in deployed environments
+    (the SAM template uses the stack ID) so stored fingerprints cannot be reversed by hashing
+    the IPv4 space.
+    """
+    salt = os.environ.get("CHECKIN_REPORTER_SALT", "").strip() or _DEFAULT_REPORTER_SALT
+    digest = hmac.new(salt.encode("utf-8"), client_ip.strip().encode("utf-8"), hashlib.sha256)
+    return digest.hexdigest()[:16]
+
+
+def _client_ip(request: Request) -> str:
+    """Resolve caller IP from API Gateway sourceIp (never trusting X-Forwarded-For)."""
+    aws_event = request.scope.get("aws.event")
+    if isinstance(aws_event, dict):
+        src_ip = (
+            aws_event.get("requestContext", {})
+            .get("http", {})
+            .get("sourceIp")
+        )
+        if isinstance(src_ip, str) and src_ip.strip():
+            return src_ip.strip()
+    return request.client.host if request.client and request.client.host else "unknown"
+
+
+def _checkin_to_live_update(
+    train_id: str,
+    checkin: dict[str, Any],
+    *,
+    retrieved_at: datetime,
+) -> CanonicalUpdate | None:
+    """Convert a stored station-snapped passenger check-in into an unverified CROWDSOURCED update.
+
+    Rejects check-ins older than 90 minutes and clamps reported delay_minutes to [0, 720].
+    """
+    station_code = str(checkin.get("station_code") or "").strip().upper()
+    observed_raw = checkin.get("observed_at")
+    if not station_code or not observed_raw:
+        return None
+    try:
+        observed_dt = datetime.fromisoformat(str(observed_raw))
+        if observed_dt.tzinfo is None or observed_dt.utcoffset() is None:
+            observed_dt = observed_dt.replace(tzinfo=timezone.utc)
+        observed_utc = observed_dt.astimezone(timezone.utc)
+        age_seconds = (retrieved_at - observed_utc).total_seconds()
+        if age_seconds > 90 * 60:
+            return None
+        effective_retrieved = max(retrieved_at, observed_utc)
+        clamped_delay = max(0, min(720, int(checkin.get("delay_minutes", 0))))
+        return normalize_update(
+            {
+                "train_id": train_id.strip().upper(),
+                "station_code": station_code,
+                "observed_at": observed_utc,
+                "scheduled_arrival": None,
+                "actual_or_reported_arrival": None,
+                "delay_minutes": clamped_delay,
+                "source_type": SourceType.CROWDSOURCED.value,
+                "source_name": str(
+                    checkin.get("source_name") or "Passenger Station Check-in (Crowdsourced / Unverified)"
+                ),
+                "retrieved_at": effective_retrieved,
+                "quality_flags": [],
+            },
+            retrieved_at=effective_retrieved,
+        )
+    except (ValueError, RecordValidationError):
+        return None
+
+
+def _resolve_crowdsourced_checkin(
+    repo: JourneyRepository | None,
+    train_id: str,
+    *,
+    retrieved_at: datetime,
+) -> tuple[CanonicalUpdate | None, list[str]]:
+    """Aggregate recent 90m check-ins by distinct reporter.
+
+    Only the newest report per reporter counts, so one caller posting repeatedly cannot
+    "corroborate" itself. A single reporter is capped at +120m; two or more distinct
+    reporters use the median of their latest reports. Check-ins stored without a
+    ``reporter_id`` (legacy records) are treated as one shared unknown reporter.
+    """
+    if repo is None:
+        return None, []
+    raw_items = repo.list_recent_train_checkins(train_id, limit=25)
+    latest_by_reporter: dict[str, CanonicalUpdate] = {}
+    for item in raw_items:  # newest first
+        update = _checkin_to_live_update(train_id, item, retrieved_at=retrieved_at)
+        if update is None:
+            continue
+        reporter = str(item.get("reporter_id") or "").strip() or _UNKNOWN_REPORTER
+        latest_by_reporter.setdefault(reporter, update)
+    valid = list(latest_by_reporter.values())
+    if not valid:
+        return None, []
+
+    latest = max(valid, key=lambda u: u.observed_at)
+    if len(valid) == 1:
+        capped_delay = min(latest.delay_minutes, _SINGLE_REPORT_DELAY_CAP_MIN)
+        capped = latest.model_copy(
+            update={
+                "delay_minutes": capped_delay,
+                "source_name": (
+                    "Passenger Station Check-in (1 uncorroborated report; capped at +120m)"
+                ),
+            }
+        )
+        return capped, ["PASSENGER_REPORTED_ANCHOR", "SINGLE_PASSENGER_UNCORROBORATED"]
+
+    median_delay = round(statistics.median(u.delay_minutes for u in valid))
+    consensus = latest.model_copy(
+        update={
+            "delay_minutes": median_delay,
+            "source_name": (
+                f"Passenger Station Check-ins ({len(valid)} distinct reporters median; crowdsourced)"
+            ),
+        }
+    )
+    return consensus, ["PASSENGER_REPORTED_ANCHOR"]
+
+
 def _build_plan_response(
     *,
     journey_id: str,
@@ -204,6 +376,12 @@ def _build_plan_response(
     simulate_stale: bool,
     scenario_source: Literal["DEFAULT", "ADMIN_BROADCAST", "GEO_WEATHER", "USER"] = "DEFAULT",
     repo: JourneyRepository | None = None,
+    anchor_station_override: str | None = None,
+    sync_crossing_weather: bool = False,
+    crossing_weather_eval: RouteSpaceTimeEvaluation | None = None,
+    schedule_clock_anchored: bool = False,
+    passenger_reported_anchor: bool = False,
+    extra_warnings: list[str] | None = None,
 ) -> tuple[JourneyPlanResponse, bool]:
     is_custom_route = False
     try:
@@ -221,6 +399,26 @@ def _build_plan_response(
         route = custom_route
         is_custom_route = True
     first_station = route["stops"][0]["station_code"]
+    stop_codes = {str(s["station_code"]).upper() for s in route["stops"]}
+    effective_anchor_station = (
+        anchor_station_override.strip().upper()
+        if anchor_station_override and anchor_station_override.strip().upper() in stop_codes
+        else first_station
+    )
+
+    st_eval: RouteSpaceTimeEvaluation | None = crossing_weather_eval
+    if st_eval is None:
+        try:
+            st_eval = evaluate_route_crossing_weather(route.get("stops", []), journey_date)
+        except Exception:
+            logger.debug("Crossing-hour weather evaluation skipped.", exc_info=True)
+            st_eval = None
+
+    propagation_route = (
+        _apply_crossing_weather_to_route(route, st_eval)
+        if (sync_crossing_weather and st_eval is not None and not is_custom_route)
+        else route
+    )
 
     latest_update: CanonicalUpdate | None = None
     is_stale = False
@@ -234,26 +432,42 @@ def _build_plan_response(
             if updates_resp.freshness_status.value == "STALE":
                 is_stale = True
                 warnings.append("STALE_OBSERVATION")
-        else:
-            effective_delay = 0
-            warnings = ["NO_LIVE_UPDATES_FALLBACK"]
-
-        provenance = SourceProvenance(
-            type=updates_resp.source_type,
-            name=updates_resp.source_name,
-            observed_at=latest_update.observed_at if latest_update else None,
-            retrieved_at=updates_resp.retrieved_at,
-            freshness=updates_resp.freshness_status,
-            age_minutes=(
-                round(
+            provenance = SourceProvenance(
+                type=updates_resp.source_type,
+                name=updates_resp.source_name,
+                observed_at=latest_update.observed_at,
+                retrieved_at=updates_resp.retrieved_at,
+                freshness=updates_resp.freshness_status,
+                age_minutes=round(
                     (updates_resp.retrieved_at - latest_update.observed_at).total_seconds()
                     / 60.0,
                     2,
+                ),
+            )
+        else:
+            now_utc = datetime.now(timezone.utc)
+            checkin_update, checkin_warnings = _resolve_crowdsourced_checkin(
+                repo, route["train_id"], retrieved_at=now_utc
+            )
+            if checkin_update is not None:
+                latest_update = checkin_update
+                effective_delay = checkin_update.delay_minutes
+                provenance = compute_source_provenance([checkin_update], retrieved_at=now_utc)
+                warnings = list(checkin_warnings)
+                if provenance.freshness == FreshnessStatus.STALE:
+                    is_stale = True
+                    warnings.append("STALE_OBSERVATION")
+            else:
+                effective_delay = 0
+                warnings = ["NO_LIVE_UPDATES_FALLBACK"]
+                provenance = SourceProvenance(
+                    type=updates_resp.source_type,
+                    name=updates_resp.source_name,
+                    observed_at=None,
+                    retrieved_at=updates_resp.retrieved_at,
+                    freshness=updates_resp.freshness_status,
+                    age_minutes=None,
                 )
-                if latest_update
-                else None
-            ),
-        )
         effective_disruption = 1.0
         is_simulated = False
     else:
@@ -262,7 +476,7 @@ def _build_plan_response(
             delay_minutes=initial_delay_minutes,
             disruption_factor=disruption_factor,
             preset_id=preset_id,
-            station_code=first_station,
+            station_code=effective_anchor_station,
             origin_station=None if is_custom_route else route["origin_station"],
             destination_station=None if is_custom_route else route["destination_station"],
             journey_date=None if is_custom_route else journey_date,
@@ -274,13 +488,19 @@ def _build_plan_response(
         is_stale = applied.simulate_stale
         provenance = applied.provenance
         warnings = list(applied.warnings)
+        if schedule_clock_anchored and effective_anchor_station != first_station:
+            warnings.append("SCHEDULE_CLOCK_ANCHORED")
+        if passenger_reported_anchor:
+            for code in (extra_warnings or ["PASSENGER_REPORTED_ANCHOR"]):
+                if code not in warnings:
+                    warnings.append(code)
         is_simulated = True
 
     effective_mode, mode_warnings = _resolve_effective_predictor_mode()
     warnings.extend(mode_warnings)
 
     propagation = propagate_route(
-        route,
+        propagation_route,
         latest_update=latest_update,
         initial_delay_minutes=effective_delay,
         disruption_factor=effective_disruption,
@@ -290,8 +510,7 @@ def _build_plan_response(
     warnings.extend(propagation.warnings)
 
     enriched_sections = list(propagation.sections)
-    try:
-        st_eval = evaluate_route_crossing_weather(route.get("stops", []), journey_date)
+    if st_eval is not None:
         by_code = {c.station_code.upper(): c for c in st_eval.per_stop}
         enriched_sections = [
             sec.model_copy(
@@ -309,8 +528,6 @@ def _build_plan_response(
             else sec
             for sec in propagation.sections
         ]
-    except Exception:
-        logger.debug("Crossing-hour weather enrichment skipped.", exc_info=True)
 
     connection_assessment: ConnectionAssessment | None = None
     alternatives = []
@@ -367,6 +584,13 @@ def plan_journey(
     journey_id = f"jr_{uuid.uuid4().hex[:12]}"
     scenario = body.scenario
 
+    anchor_station_override: str | None = None
+    crossing_weather_eval: RouteSpaceTimeEvaluation | None = None
+    sync_crossing_weather = False
+    schedule_clock_anchored = False
+    passenger_reported_anchor = False
+    checkin_warnings: list[str] = []
+
     if scenario is None:
         if body.apply_corridor_weather:
             active_weather, has_admin_broadcast = get_active_weather_with_source(repo)
@@ -378,10 +602,10 @@ def plan_journey(
                 simulate_stale = active_weather.simulate_stale
                 scenario_source: Literal["DEFAULT", "ADMIN_BROADCAST", "GEO_WEATHER", "USER"] = "ADMIN_BROADCAST"
             else:
-                latest_checkin = repo.get_latest_train_checkin(body.train_id)
                 geo_preset = ScenarioPresetId.CLEAR
                 geo_factor = 1.0
                 geo_delay = 0
+                preview_route: dict[str, Any] | None = None
                 try:
                     preview_route = get_route_for_journey(
                         body.train_id, body.origin_station, body.destination_station, body.journey_date
@@ -392,6 +616,7 @@ def plan_journey(
                     st_eval = evaluate_route_crossing_weather(
                         preview_route.get("stops", []), body.journey_date
                     )
+                    crossing_weather_eval = st_eval
                     if st_eval.source_name == "OPEN_METEO_HOURLY" or st_eval.worst_preset == ScenarioPresetId.SEVERE_FOG:
                         if st_eval.recommended_delay_minutes > geo_delay:
                             geo_delay = st_eval.recommended_delay_minutes
@@ -410,8 +635,13 @@ def plan_journey(
                 except RouteNotFoundError:
                     pass
 
-                if latest_checkin is not None:
-                    checkin_delay = int(latest_checkin.get("delay_minutes", 0))
+                checkin_update, checkin_warnings = _resolve_crowdsourced_checkin(
+                    repo, body.train_id, retrieved_at=datetime.now(timezone.utc)
+                )
+                if checkin_update is not None:
+                    checkin_delay = checkin_update.delay_minutes
+                    anchor_station_override = checkin_update.station_code or None
+                    passenger_reported_anchor = True
                     scenario_mode = "SIMULATED"
                     delay_arg = max(checkin_delay, geo_delay)
                     preset_id = (
@@ -426,6 +656,7 @@ def plan_journey(
                     disruption_arg = max(geo_factor, 1.15 if delay_arg >= 15 else 1.0)
                     simulate_stale = False
                     scenario_source = "USER"
+                    sync_crossing_weather = geo_preset != ScenarioPresetId.CLEAR or geo_delay > 0
                 elif geo_preset != ScenarioPresetId.CLEAR or geo_delay > 0:
                     scenario_mode = "SIMULATED"
                     preset_id = geo_preset
@@ -433,6 +664,7 @@ def plan_journey(
                     disruption_arg = geo_factor
                     simulate_stale = False
                     scenario_source = "GEO_WEATHER"
+                    sync_crossing_weather = True
                 else:
                     scenario_mode = "SIMULATED"
                     preset_id = active_weather.preset_id
@@ -440,6 +672,15 @@ def plan_journey(
                     disruption_arg = active_weather.disruption_factor
                     simulate_stale = active_weather.simulate_stale
                     scenario_source = "DEFAULT"
+
+                if anchor_station_override is None and preview_route is not None:
+                    clock_station = resolve_live_schedule_anchor(
+                        preview_route.get("stops", []),
+                        delay_minutes=delay_arg or 0,
+                    )
+                    if clock_station is not None:
+                        anchor_station_override = clock_station
+                        schedule_clock_anchored = True
         else:
             scenario_mode = "SIMULATED"
             preset_id = None
@@ -478,6 +719,12 @@ def plan_journey(
             simulate_stale=simulate_stale,
             scenario_source=scenario_source,
             repo=repo,
+            anchor_station_override=anchor_station_override,
+            sync_crossing_weather=sync_crossing_weather,
+            crossing_weather_eval=crossing_weather_eval,
+            schedule_clock_anchored=schedule_clock_anchored,
+            passenger_reported_anchor=passenger_reported_anchor,
+            extra_warnings=checkin_warnings,
         )
     except RouteNotFoundError as exc:
         raise _http_error(404, "ROUTE_NOT_FOUND", str(exc)) from exc

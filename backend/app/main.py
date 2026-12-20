@@ -22,6 +22,7 @@ from mangum import Mangum
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from app.api.admin_routes import admin_router
+from app.api.helpline_routes import helpline_admin_router, helpline_public_router
 from app.api.routes import router, validate_runtime_config
 from app.api.schedule_routes import checkin_public_router, schedule_admin_router
 from app.api.voice_routes import voice_router
@@ -369,8 +370,14 @@ def create_app() -> FastAPI:
         CORSMiddleware,
         allow_origins=[origin],
         allow_credentials=False,
-        allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
-        allow_headers=["Accept", "Content-Type", "X-Admin-Key", "X-Request-ID"],
+        allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
+        allow_headers=[
+            "Accept",
+            "Content-Type",
+            "X-Admin-Key",
+            "X-Request-ID",
+            "X-Ticket-Token",
+        ],
         expose_headers=["X-Request-ID"],
         max_age=600,
     )
@@ -381,6 +388,8 @@ def create_app() -> FastAPI:
     app.include_router(voice_router)
     app.include_router(schedule_admin_router)
     app.include_router(checkin_public_router)
+    app.include_router(helpline_public_router)
+    app.include_router(helpline_admin_router)
 
     @app.get("/health", response_model=HealthResponse)
     def health() -> HealthResponse:

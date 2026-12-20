@@ -1,5 +1,6 @@
 import { Suspense, lazy, useCallback, useEffect, useState } from 'react';
 import { apiClient, hasAdminAccessConfigured, isAdminSwitcherVisible } from './api/client';
+import { HelplineModal } from './components/common/HelplineModal';
 import { Navbar } from './components/common/Navbar';
 import { SetupPage } from './pages/SetupPage';
 
@@ -34,6 +35,22 @@ function setUrlJourneyId(journeyId: string | null) {
   }
 }
 
+function syncAdminUrl(isAdmin: boolean) {
+  try {
+    const url = new URL(window.location.href);
+    url.searchParams.delete('mode');
+    if (isAdmin) {
+      url.pathname = '/admin';
+      url.searchParams.delete('journey');
+    } else if (url.pathname.startsWith('/admin')) {
+      url.pathname = '/';
+    }
+    window.history.replaceState({}, '', url.toString());
+  } catch {
+    // Ignore history API restrictions
+  }
+}
+
 export default function App() {
   const initialAdmin =
     typeof window !== 'undefined' &&
@@ -57,8 +74,10 @@ export default function App() {
   const [isAddTrainOpen, setIsAddTrainOpen] = useState(false);
   const [threatCount, setThreatCount] = useState(0);
   const [focusThreatenedSignal, setFocusThreatenedSignal] = useState(0);
+  const [isHelplineOpen, setIsHelplineOpen] = useState(false);
 
   const showAdminSwitcher = adminAuthRevision >= 0 && isAdminSwitcherVisible();
+  const isAdminUnlocked = adminAuthRevision >= 0 && hasAdminAccessConfigured();
 
   const handlePlanJourney = async (payload: JourneyPlanRequest) => {
     setIsLoading(true);
@@ -105,13 +124,6 @@ export default function App() {
     }
   }, [handleLookupJourney]);
 
-  useEffect(() => {
-    if (roleMode !== 'admin' || !hasAdminAccessConfigured()) return;
-    void apiClient.getAdminWeather().catch(() => {
-      // AdminControlCenter surfaces 401/403 or load errors with full context
-    });
-  }, [roleMode, adminAuthRevision]);
-
   const handleSubscribeAlert = async (payload: AlertSubscriptionRequest) => {
     if (!journeyData) {
       throw new Error('No active journey to subscribe.');
@@ -135,14 +147,29 @@ export default function App() {
       throw new Error('No active journey for check-in.');
     }
     const res = await apiClient.submitTrainCheckin(journeyData.train_id, payload);
-    // Reflect the crowdsourced delay immediately on the active journey prediction
-    const delay = res.reported_delay_minutes;
-    const preset = delay >= 35 ? 'severe_fog' : delay >= 15 ? 'moderate_delay' : 'clear';
-    const updated = await apiClient.simulateJourney(journeyData.journey_id, {
-      preset_id: preset,
-      delay_minutes: delay,
-    });
+    // Re-plan against the backend/mock repo so the stored passenger check-in re-anchors
+    // the route with PASSENGER_REPORTED_ANCHOR and CROWDSOURCED provenance instead of
+    // overwriting provenance with a What-If SIMULATED run.
+    const baseRequest: JourneyPlanRequest =
+      lastRequest
+        ? { ...lastRequest, scenario: undefined, apply_corridor_weather: true }
+        : {
+            train_id: journeyData.train_id,
+            origin_station: journeyData.origin_station,
+            destination_station: journeyData.destination_station,
+            journey_date: journeyData.journey_date,
+            connection: journeyData.connection
+              ? {
+                  departure_at: journeyData.connection.departure_at,
+                  minimum_transfer_minutes: journeyData.connection.minimum_transfer_minutes,
+                  transfer_source: journeyData.connection.transfer_source,
+                }
+              : undefined,
+            apply_corridor_weather: true,
+          };
+    const updated = await apiClient.planJourney(baseRequest);
     setJourneyData(updated);
+    setUrlJourneyId(updated.journey_id);
     return res;
   };
 
@@ -161,15 +188,18 @@ export default function App() {
       <Navbar
         roleMode={roleMode}
         showAdminSwitcher={showAdminSwitcher}
+        isAdminUnlocked={isAdminUnlocked}
         onChangeRole={(mode) => {
           setErrorMessage(null);
           setRoleMode(mode);
+          syncAdminUrl(mode === 'admin');
         }}
         onLookupJourney={(id) => void handleLookupJourney(id)}
         onGoHome={() => {
           setErrorMessage(null);
           setRoleMode('passenger');
           setView('setup');
+          syncAdminUrl(false);
           setUrlJourneyId(null);
         }}
         showHomeLink={view === 'dashboard'}
@@ -179,6 +209,7 @@ export default function App() {
           setView('voice');
         }}
         isVoiceActive={view === 'voice' && roleMode === 'passenger'}
+        onOpenHelpline={() => setIsHelplineOpen(true)}
         adminSearchQuery={adminSearchQuery}
         onAdminSearchChange={setAdminSearchQuery}
         onOpenAddTrain={() => setIsAddTrainOpen(true)}
@@ -201,7 +232,10 @@ export default function App() {
               onCloseAddTrain={() => setIsAddTrainOpen(false)}
               onThreatCountChange={setThreatCount}
               onAdminAuthChange={() => setAdminAuthRevision((n) => n + 1)}
-              onExitAdmin={() => setRoleMode('passenger')}
+              onExitAdmin={() => {
+                setRoleMode('passenger');
+                syncAdminUrl(false);
+              }}
               focusThreatenedSignal={focusThreatenedSignal}
             />
           ) : view === 'voice' ? (
@@ -234,10 +268,20 @@ export default function App() {
               onSubscribeAlert={handleSubscribeAlert}
               onSimulate={handleSimulateJourney}
               onCheckin={handleTrainCheckin}
+              onOpenHelpline={() => setIsHelplineOpen(true)}
             />
           )}
         </Suspense>
       </main>
+
+      <HelplineModal
+        isOpen={isHelplineOpen}
+        onClose={() => setIsHelplineOpen(false)}
+        trainId={journeyData?.train_id}
+        stationCode={journeyData?.destination_station}
+        journeyId={journeyData?.journey_id}
+        riskBand={journeyData?.connection?.risk_band}
+      />
     </div>
   );
 }

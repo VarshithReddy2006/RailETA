@@ -9,11 +9,20 @@ import type {
   FleetTrainCreateRequest,
   FleetTrainStatus,
   HealthResponse,
+  HelplineAdminUpdateRequest,
+  HelplineDirectoryResponse,
+  HelplineRequestCreate,
+  HelplineTicketAdminResponse,
+  HelplineTicketCreateResponse,
+  HelplineTicketListResponse,
+  HelplineTicketPublicResponse,
+  HelplineTicketStatus,
   JourneyCompareRequest,
   JourneyCompareResponse,
   JourneyPlanRequest,
   JourneyPlanResponse,
   NationalFleetResponse,
+  RiskBand,
   SimulateRequest,
   TrainCheckinRequest,
   TrainCheckinResponse,
@@ -287,5 +296,74 @@ export const apiClient = {
       method: 'POST',
       body: JSON.stringify(payload),
     });
+  },
+
+  async getHelplineDirectory(params?: {
+    trainId?: string;
+    stationCode?: string;
+    riskBand?: RiskBand;
+  }): Promise<HelplineDirectoryResponse> {
+    if (USE_MOCK) return mockApi.getHelplineDirectory(params);
+    const qs = new URLSearchParams();
+    if (params?.trainId) qs.set('train_id', params.trainId);
+    if (params?.stationCode) qs.set('station_code', params.stationCode);
+    if (params?.riskBand) qs.set('risk_band', params.riskBand);
+    const q = qs.toString();
+    return requestJson<HelplineDirectoryResponse>(`/v1/helpline/directory${q ? `?${q}` : ''}`);
+  },
+
+  async createHelplineRequest(
+    payload: HelplineRequestCreate
+  ): Promise<HelplineTicketCreateResponse> {
+    if (USE_MOCK) return mockApi.createHelplineRequest(payload);
+    return requestJson<HelplineTicketCreateResponse>('/v1/helpline/requests', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  async getHelplineRequest(
+    ticketId: string,
+    accessToken: string
+  ): Promise<HelplineTicketPublicResponse> {
+    if (USE_MOCK) return mockApi.getHelplineRequest(ticketId, accessToken);
+    return requestJson<HelplineTicketPublicResponse>(
+      `/v1/helpline/requests/${encodeURIComponent(ticketId)}`,
+      {
+        headers: { 'X-Ticket-Token': accessToken },
+      }
+    );
+  },
+
+  async listAdminHelplineRequests(params?: {
+    status?: HelplineTicketStatus | '';
+    category?: string;
+    limit?: number;
+    cursor?: string | null;
+  }): Promise<HelplineTicketListResponse> {
+    if (USE_MOCK) return mockApi.listAdminHelplineRequests(params);
+    const qs = new URLSearchParams();
+    if (params?.status) qs.set('status', params.status);
+    if (params?.category) qs.set('category', params.category);
+    if (params?.limit) qs.set('limit', String(params.limit));
+    if (params?.cursor) qs.set('cursor', params.cursor);
+    const q = qs.toString();
+    return requestJson<HelplineTicketListResponse>(
+      `/v1/admin/helpline/requests${q ? `?${q}` : ''}`
+    );
+  },
+
+  async updateAdminHelplineRequest(
+    ticketId: string,
+    payload: HelplineAdminUpdateRequest
+  ): Promise<HelplineTicketAdminResponse> {
+    if (USE_MOCK) return mockApi.updateAdminHelplineRequest(ticketId, payload);
+    return requestJson<HelplineTicketAdminResponse>(
+      `/v1/admin/helpline/requests/${encodeURIComponent(ticketId)}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify(payload),
+      }
+    );
   },
 };

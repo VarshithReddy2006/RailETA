@@ -3,12 +3,20 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import threading
+import time
 from typing import Any, Literal
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, Query, Request
 
 from app.api.admin_routes import require_admin_key
-from app.api.routes import _http_error, get_journey_repository
+from app.api.routes import (
+    _client_ip,
+    _http_error,
+    _resolve_crowdsourced_checkin,
+    get_journey_repository,
+    reporter_fingerprint,
+)
 from app.db import JourneyRepository
 from app.schemas import (
     CongestionHotspotItem,
@@ -63,6 +71,17 @@ schedule_admin_router = APIRouter(
 )
 
 checkin_public_router = APIRouter(tags=["checkins"])
+
+_CHECKIN_RATE_WINDOW_SECONDS = 600.0
+_MAX_CHECKINS_PER_IP = 10
+_CHECKIN_RATE_LOCK = threading.Lock()
+_CHECKIN_TIMESTAMPS: dict[str, list[float]] = {}
+
+
+def reset_checkin_rate_limit() -> None:
+    """Clear per-IP check-in rate-limit state (used in test isolation)."""
+    with _CHECKIN_RATE_LOCK:
+        _CHECKIN_TIMESTAMPS.clear()
 
 
 def _compute_national_train_metrics(
@@ -478,7 +497,14 @@ def get_national_train_detail(
             use_admin_override=use_override,
         )
         ev = eval_map.get(clean_train)
-        checkin = repo.get_latest_train_checkin(clean_train)
+        checkin_update, _ = _resolve_crowdsourced_checkin(
+            repo, clean_train, retrieved_at=datetime.now(timezone.utc)
+        )
+        checkin = (
+            {"station_code": checkin_update.station_code, "delay_minutes": checkin_update.delay_minutes}
+            if checkin_update is not None
+            else None
+        )
         updates: dict[str, Any] = {
             "progress_pct": active_snap.progress_pct,
             "current_lat": active_snap.current_lat,
@@ -540,9 +566,25 @@ def get_national_train_detail(
 def submit_train_checkin(
     train_id: str,
     body: TrainCheckinRequest,
+    request: Request,
     repo: JourneyRepository = Depends(get_journey_repository),
 ) -> TrainCheckinResponse:
     """Record a privacy-safe station-snapped passenger check-in (never stores raw GPS coords)."""
+    client_ip = _client_ip(request)
+    now_mono = time.monotonic()
+    with _CHECKIN_RATE_LOCK:
+        recent = [
+            ts for ts in _CHECKIN_TIMESTAMPS.get(client_ip, [])
+            if (now_mono - ts) < _CHECKIN_RATE_WINDOW_SECONDS
+        ]
+        if len(recent) >= _MAX_CHECKINS_PER_IP:
+            raise _http_error(
+                429,
+                "CHECKIN_RATE_LIMITED",
+                "Too many passenger delay check-ins from this IP. Please retry in a few minutes.",
+            )
+        recent.append(now_mono)
+        _CHECKIN_TIMESTAMPS[client_ip] = recent
     clean_train = train_id.strip().upper()
     if not clean_train or "#" in clean_train:
         raise _http_error(422, "INVALID_TRAIN_ID", "train_id must be non-empty and free of '#'.")
@@ -590,10 +632,13 @@ def submit_train_checkin(
             "train_id": clean_train,
             "station_code": snapped_code,
             "station_name": snapped_name,
-            "delay_minutes": body.reported_delay_minutes,
+            "delay_minutes": max(0, min(720, body.reported_delay_minutes)),
             "observed_at": observed_dt.isoformat(),
-            "source_type": "LIVE",
-            "source_name": "Passenger Station Check-in (GPS-Snapped)",
+            "source_type": "CROWDSOURCED",
+            "source_name": "Passenger Station Check-in (Crowdsourced / Unverified)",
+            # Keyed hash of the caller IP (raw IP never stored) so repeat reports from
+            # one caller collapse to a single reporter during corroboration.
+            "reporter_id": reporter_fingerprint(client_ip),
         },
     )
 

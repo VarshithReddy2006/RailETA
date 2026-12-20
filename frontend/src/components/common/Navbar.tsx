@@ -1,16 +1,18 @@
 import { useState, type FormEvent } from 'react';
-import { Bell, Mic, Plus, Search, TrainFront } from 'lucide-react';
+import { Bell, Headphones, Mic, Plus, Search, TrainFront } from 'lucide-react';
 import { apiClient } from '../../api/client';
 
 interface NavbarProps {
   roleMode: 'passenger' | 'admin';
   showAdminSwitcher: boolean;
+  isAdminUnlocked?: boolean;
   onChangeRole: (mode: 'passenger' | 'admin') => void;
   onLookupJourney: (journeyId: string) => void;
   onGoHome: () => void;
   showHomeLink?: boolean;
   onOpenVoice: () => void;
   isVoiceActive: boolean;
+  onOpenHelpline: () => void;
   adminSearchQuery: string;
   onAdminSearchChange: (q: string) => void;
   onOpenAddTrain: () => void;
@@ -21,12 +23,14 @@ interface NavbarProps {
 export function Navbar({
   roleMode,
   showAdminSwitcher,
+  isAdminUnlocked = false,
   onChangeRole,
   onLookupJourney,
   onGoHome,
   showHomeLink = false,
   onOpenVoice,
   isVoiceActive,
+  onOpenHelpline,
   adminSearchQuery,
   onAdminSearchChange,
   onOpenAddTrain,
@@ -103,7 +107,8 @@ export function Navbar({
 
         {/* Right Controls: Admin Search + Bell + Add New Train OR Passenger Trip Loader */}
         {roleMode === 'admin' ? (
-          <div className="flex flex-wrap items-center gap-2">
+          isAdminUnlocked ? (
+            <div className="flex flex-wrap items-center gap-2">
             <div className="relative">
               <Search className="h-3.5 w-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
               <input
@@ -133,13 +138,27 @@ export function Navbar({
 
             <button
               type="button"
+              onClick={onOpenHelpline}
+              className="px-3 py-1.5 text-xs font-semibold rounded-xl bg-emerald-50 text-emerald-800 border border-emerald-200 hover:bg-emerald-100 inline-flex items-center gap-1.5 cursor-pointer"
+            >
+              <Headphones className="h-3.5 w-3.5" />
+              Helpline 139
+            </button>
+
+            <button
+              type="button"
               onClick={onOpenAddTrain}
               className="px-3 py-1.5 sm:px-3.5 sm:py-2 text-xs font-semibold rounded-xl bg-slate-900 hover:bg-slate-800 text-white inline-flex items-center gap-1.5 transition-colors cursor-pointer"
             >
               <Plus className="h-3.5 w-3.5" />
               Add New Train
             </button>
-          </div>
+            </div>
+          ) : (
+            <span className="text-[11px] font-semibold px-2.5 py-1 rounded-full bg-slate-100 text-slate-600 border border-slate-200">
+              Admin Portal Locked
+            </span>
+          )
         ) : (
           <div className="flex flex-wrap items-center gap-1.5 sm:gap-2.5 w-full sm:w-auto">
             <button
@@ -155,6 +174,15 @@ export function Navbar({
               <Mic className="h-3.5 w-3.5" />
               <span className="sm:hidden">Voice</span>
               <span className="hidden sm:inline">Voice Assistant</span>
+            </button>
+            <button
+              type="button"
+              onClick={onOpenHelpline}
+              className="px-2.5 sm:px-3 py-1.5 text-xs font-semibold rounded-lg bg-emerald-50 text-emerald-800 border border-emerald-200 hover:bg-emerald-100 inline-flex items-center gap-1.5 transition-colors cursor-pointer shrink-0"
+            >
+              <Headphones className="h-3.5 w-3.5" />
+              <span className="sm:hidden">139</span>
+              <span className="hidden sm:inline">Helpline 139</span>
             </button>
             <form onSubmit={handleLookup} className="flex items-center gap-1.5 flex-1 sm:flex-initial min-w-0">
               <div className="relative flex-1 sm:flex-initial min-w-0">

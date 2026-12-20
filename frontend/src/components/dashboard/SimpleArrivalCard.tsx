@@ -8,8 +8,10 @@ interface SimpleArrivalCardProps {
 }
 
 export function SimpleArrivalCard({ data }: SimpleArrivalCardProps) {
-  const { arrival, source, destination_station } = data;
+  const { arrival, source, destination_station, warnings } = data;
   const tz = getLocalTimezoneShort();
+  const isCrowdsourced =
+    source.type === 'CROWDSOURCED' || Boolean(warnings?.includes('PASSENGER_REPORTED_ANCHOR'));
 
   const schedMin = toEpochMinutes(arrival.scheduled_at);
   const p10Min = toEpochMinutes(arrival.p10);
@@ -28,8 +30,13 @@ export function SimpleArrivalCard({ data }: SimpleArrivalCardProps) {
         <span className="text-xs font-semibold uppercase tracking-wide text-slate-500">
           Expected Arrival at {destination_station}
         </span>
-        <ProvenanceBadge sourceType={source.type} compact />
+        <ProvenanceBadge sourceType={isCrowdsourced ? 'CROWDSOURCED' : source.type} compact />
       </div>
+      {isCrowdsourced && (
+        <p className="text-[11px] font-medium text-indigo-800 bg-indigo-50 border border-indigo-200 rounded-lg px-2.5 py-1.5">
+          Based on a passenger check-in; verify with NTES or 139.
+        </p>
+      )}
 
       <div className="flex flex-wrap items-baseline gap-3">
         <span className="text-4xl font-extrabold tracking-tight tabular-nums text-slate-900">

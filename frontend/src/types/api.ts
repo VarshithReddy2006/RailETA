@@ -1,4 +1,4 @@
-export type SourceType = 'LIVE' | 'HISTORICAL' | 'SIMULATED';
+export type SourceType = 'LIVE' | 'CROWDSOURCED' | 'HISTORICAL' | 'SIMULATED';
 
 export type FreshnessStatus = 'FRESH' | 'STALE' | 'UNAVAILABLE' | 'NOT_APPLICABLE';
 
@@ -443,4 +443,94 @@ export interface JourneyCompareResponse {
   journey_date: string;
   trains: TrainFogOption[];
   note: string;
+}
+
+export interface HelplineChannelItem {
+  id: string;
+  name: string;
+  number: string;
+  dial_uri: string;
+  email?: string | null;
+  portal_url?: string | null;
+  ivr_steps: string[];
+  availability: string;
+  category: string;
+  description: string;
+  last_verified: string;
+  source_url: string;
+}
+
+export interface OfflineSmsCommand {
+  id: string;
+  label: string;
+  command_text: string;
+  sms_uri: string;
+  description: string;
+}
+
+export interface HelplineDirectoryResponse {
+  status: 'OK';
+  has_journey_context: boolean;
+  resolved_std_code?: string | null;
+  recommended_channel_id: string;
+  recommended_reason: string;
+  channels: HelplineChannelItem[];
+  sms_commands: OfflineSmsCommand[];
+  railmadad_url: string;
+  irctc_equery_url: string;
+  irctc_tdr_email: string;
+  refund_rules_url: string;
+  mailto_tdr_uri?: string | null;
+  prefilled_complaint_summary: string;
+  spoken_script: string;
+}
+
+export type HelplineCategory =
+  | 'MISSED_CONNECTION_TDR'
+  | 'EMERGENCY_139_ESCALATION'
+  | 'FOG_DELAY_ASSISTANCE'
+  | 'GENERAL_SUPPORT';
+
+export type HelplineTicketStatus = 'OPEN' | 'ACKNOWLEDGED' | 'RESOLVED';
+
+export interface HelplineRequestCreate {
+  category: Exclude<HelplineCategory, 'EMERGENCY_139_ESCALATION'>;
+  train_id?: string | null;
+  journey_id?: string | null;
+  station_code?: string | null;
+  notes?: string;
+}
+
+export interface HelplineTicketPublicResponse {
+  ticket_id: string;
+  status: HelplineTicketStatus;
+  category: HelplineCategory;
+  train_id?: string | null;
+  journey_id?: string | null;
+  station_code?: string | null;
+  notes: string;
+  recommended_action: string;
+  operator_note?: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface HelplineTicketCreateResponse extends HelplineTicketPublicResponse {
+  access_token: string;
+}
+
+export interface HelplineTicketAdminResponse extends HelplineTicketPublicResponse {
+  dispatch_mode: 'SNS_OPERATOR_ALERT' | 'OPERATOR_QUEUE';
+}
+
+export interface HelplineTicketListResponse {
+  status: 'OK';
+  tickets: HelplineTicketAdminResponse[];
+  next_cursor?: string | null;
+  total_matching: number;
+}
+
+export interface HelplineAdminUpdateRequest {
+  status: HelplineTicketStatus;
+  operator_note: string;
 }

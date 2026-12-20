@@ -1,3 +1,5 @@
+import helplineFixture from '../data/railway_helplines.json';
+import { buildStaticHelplineDirectory, redactPiiText } from './helplineShared';
 import {
   haversineKm,
   loadIndiaRailData,
@@ -22,6 +24,14 @@ import type {
   FleetTrainCreateRequest,
   FleetTrainStatus,
   HealthResponse,
+  HelplineAdminUpdateRequest,
+  HelplineDirectoryResponse,
+  HelplineRequestCreate,
+  HelplineTicketAdminResponse,
+  HelplineTicketCreateResponse,
+  HelplineTicketListResponse,
+  HelplineTicketPublicResponse,
+  HelplineTicketStatus,
   JourneyCompareRequest,
   JourneyCompareResponse,
   JourneyPlanRequest,
@@ -438,7 +448,22 @@ export const mockApi = {
       : corridor
         ? 'ADMIN_BROADCAST'
         : 'DEFAULT';
-    return buildDynamicMockResponse(id, req, delay, preset, stale, scenarioSource);
+    const resp = await buildDynamicMockResponse(id, req, delay, preset, stale, scenarioSource);
+    if (chk) {
+      resp.source = {
+        ...resp.source,
+        type: 'CROWDSOURCED',
+        name: 'RailETA Crowdsourced Passenger Check-in (Unverified)',
+        observed_at: chk.observed_at,
+        age_minutes: 0,
+        freshness: 'FRESH',
+      };
+      if (!resp.warnings.includes('PASSENGER_REPORTED_ANCHOR')) {
+        resp.warnings = ['PASSENGER_REPORTED_ANCHOR', ...resp.warnings];
+      }
+      persistMockEntry(id, req, resp);
+    }
+    return resp;
   },
 
   async getJourney(journeyId: string): Promise<JourneyPlanResponse> {
@@ -598,7 +623,129 @@ export const mockApi = {
       payload.limit ?? 8
     );
   },
+
+  async getHelplineDirectory(params?: {
+    trainId?: string;
+    stationCode?: string;
+    riskBand?: RiskBand;
+  }): Promise<HelplineDirectoryResponse> {
+    return buildStaticHelplineDirectory(params);
+  },
+
+  async createHelplineRequest(
+    payload: HelplineRequestCreate
+  ): Promise<HelplineTicketCreateResponse> {
+    if ((payload as { category: string }).category === 'EMERGENCY_139_ESCALATION') {
+      throw new Error(
+        'For urgent medical or security emergencies, dial 139 (Press 1) or 112 directly instead of submitting a web ticket.'
+      );
+    }
+    const id = `hlp_${Math.random().toString(16).slice(2, 12)}`;
+    const access_token = `tok_${Math.random().toString(36).slice(2)}${Math.random().toString(36).slice(2)}`;
+    const now = new Date().toISOString();
+    const safeNotes = redactPiiText((payload.notes ?? '').trim());
+    const cleanTrain = payload.train_id?.trim().toUpperCase() || null;
+    const cleanStation = payload.station_code?.trim().toUpperCase() || null;
+    const refundUrl = helplineFixture.portals.refund_rules_url;
+    const recommended_action =
+      payload.category === 'MISSED_CONNECTION_TDR'
+        ? `Dial 14646 or review official IRCTC refund/TDR deadlines (${refundUrl}). If using etickets@irctc.co.in, email from your IRCTC-registered address only.`
+        : `Your anonymous ticket was logged for operator guidance. For direct rail updates dial 139 or SMS 'SPOT ${cleanTrain ?? '<TRAIN-NO>'}' to 139.`;
+
+    const stored: MockStoredHelplineTicket = {
+      ticket_id: id,
+      status: 'OPEN',
+      category: payload.category,
+      train_id: cleanTrain,
+      journey_id: payload.journey_id ?? null,
+      station_code: cleanStation,
+      notes: safeNotes,
+      recommended_action,
+      dispatch_mode: 'OPERATOR_QUEUE',
+      operator_note: null,
+      created_at: now,
+      updated_at: now,
+      access_token,
+    };
+    const existing = loadMockHelplineTickets();
+    saveMockHelplineTickets([stored, ...existing]);
+    const { access_token: _tok, dispatch_mode: _dm, ...pub } = stored;
+    return { ...pub, access_token };
+  },
+
+  async getHelplineRequest(
+    ticketId: string,
+    accessToken: string
+  ): Promise<HelplineTicketPublicResponse> {
+    const found = loadMockHelplineTickets().find((t) => t.ticket_id === ticketId);
+    if (!found || !accessToken || found.access_token !== accessToken.trim()) {
+      throw new Error(`Helpline ticket '${ticketId}' not found.`);
+    }
+    const { access_token: _tok, dispatch_mode: _dm, ...pub } = found;
+    return pub;
+  },
+
+  async listAdminHelplineRequests(params?: {
+    status?: HelplineTicketStatus | '';
+    category?: string;
+    limit?: number;
+    cursor?: string | null;
+  }): Promise<HelplineTicketListResponse> {
+    let items = loadMockHelplineTickets();
+    if (params?.status) {
+      items = items.filter((t) => t.status === params.status);
+    }
+    if (params?.category) {
+      items = items.filter((t) => t.category === params.category);
+    }
+    const total_matching = items.length;
+    const offset = params?.cursor ? Math.max(0, Number.parseInt(params.cursor, 10) || 0) : 0;
+    const limit = Math.max(1, Math.min(params?.limit ?? 20, 100));
+    const page = items.slice(offset, offset + limit);
+    const next_cursor = offset + limit < total_matching ? String(offset + limit) : null;
+    const tickets: HelplineTicketAdminResponse[] = page.map(({ access_token: _tok, ...rest }) => rest);
+    return { status: 'OK', tickets, next_cursor, total_matching };
+  },
+
+  async updateAdminHelplineRequest(
+    ticketId: string,
+    payload: HelplineAdminUpdateRequest
+  ): Promise<HelplineTicketAdminResponse> {
+    const list = loadMockHelplineTickets();
+    const idx = list.findIndex((t) => t.ticket_id === ticketId);
+    if (idx === -1) throw new Error(`Ticket ${ticketId} not found.`);
+    const updated: MockStoredHelplineTicket = {
+      ...list[idx],
+      status: payload.status,
+      operator_note: payload.operator_note,
+      updated_at: new Date().toISOString(),
+    };
+    list[idx] = updated;
+    saveMockHelplineTickets(list);
+    const { access_token: _tok, ...adminTicket } = updated;
+    return adminTicket;
+  },
 };
+
+type MockStoredHelplineTicket = HelplineTicketAdminResponse & { access_token: string };
+
+function loadMockHelplineTickets(): MockStoredHelplineTicket[] {
+  try {
+    const raw = sessionStorage.getItem('raileta_mock_helpline_tickets');
+    if (raw) return JSON.parse(raw);
+  } catch {
+    // ignore
+  }
+  return [];
+}
+
+function saveMockHelplineTickets(tickets: MockStoredHelplineTicket[]) {
+  try {
+    sessionStorage.setItem('raileta_mock_helpline_tickets', JSON.stringify(tickets));
+  } catch {
+    // ignore
+  }
+}
 
 const WEATHER_PRESET_META: Record<
   ScenarioPresetId,

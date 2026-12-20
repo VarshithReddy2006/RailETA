@@ -10,6 +10,9 @@ interface ContextBarProps {
 
 export function ContextBar({ data }: ContextBarProps) {
   const [copied, setCopied] = useState(false);
+  const isCrowdsourced =
+    data.source.type === 'CROWDSOURCED' ||
+    Boolean(data.warnings?.includes('PASSENGER_REPORTED_ANCHOR'));
 
   const handleCopyId = async () => {
     try {
@@ -28,7 +31,10 @@ export function ContextBar({ data }: ContextBarProps) {
           <h1 className="text-lg sm:text-xl font-bold text-slate-900 tracking-tight">
             {data.train_id} · {data.origin_station} → {data.destination_station}
           </h1>
-          <ProvenanceBadge sourceType={data.source.type} freshness={data.source.freshness} />
+          <ProvenanceBadge
+            sourceType={isCrowdsourced ? 'CROWDSOURCED' : data.source.type}
+            freshness={data.source.freshness}
+          />
           {data.scenario_source === 'ADMIN_BROADCAST' && (
             <span className="inline-flex items-center gap-1 rounded-full bg-amber-50 px-2.5 py-0.5 text-[11px] font-semibold text-amber-800 border border-amber-200">
               Admin Corridor Weather Broadcast
@@ -54,6 +60,11 @@ export function ContextBar({ data }: ContextBarProps) {
           </span>
           <span>Source: {data.source.name}</span>
         </div>
+        {isCrowdsourced && (
+          <p className="text-xs font-medium text-indigo-800">
+            Based on a passenger check-in; verify with NTES or 139.
+          </p>
+        )}
       </div>
 
       <div className="flex items-center gap-2">

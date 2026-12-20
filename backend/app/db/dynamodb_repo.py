@@ -632,21 +632,183 @@ class JourneyRepository:
         self._table.put_item(Item=_to_dynamo_value(item))
         return _from_dynamo_value(item)
 
-    def get_latest_train_checkin(self, train_id: str) -> dict[str, Any] | None:
-        """Load the latest non-expired check-in for a train."""
+    def list_recent_train_checkins(
+        self, train_id: str, *, limit: int = 10
+    ) -> list[dict[str, Any]]:
+        """Load up to ``limit`` recent non-expired check-ins for a train (newest first)."""
         clean_train = _require_identifier(train_id.upper(), "train_id")
         now_epoch = int(datetime.now(timezone.utc).timestamp())
         response = self._table.query(
             KeyConditionExpression=Key("PK").eq(f"TRAIN#{clean_train}") & Key("SK").begins_with("UPDATE#"),
             ConsistentRead=True,
             ScanIndexForward=False,
-            Limit=5,
+            Limit=max(1, min(25, limit)),
         )
+        results: list[dict[str, Any]] = []
         for item in response.get("Items") or []:
             if self._is_expired(item, now_epoch):
                 continue
             parsed = _from_dynamo_value(item)
             payload = parsed.get("payload")
             if isinstance(payload, dict):
-                return payload
-        return None
+                results.append(payload)
+        return results
+
+    def get_latest_train_checkin(self, train_id: str) -> dict[str, Any] | None:
+        """Load the latest non-expired check-in for a train."""
+        items = self.list_recent_train_checkins(train_id, limit=5)
+        return items[0] if items else None
+
+    def save_helpline_ticket(
+        self,
+        ticket_id: str,
+        ticket_payload: Mapping[str, Any],
+        *,
+        ttl_seconds: int = 7 * 86400,
+    ) -> dict[str, Any]:
+        """Persist a zero-PII helpline issue ticket under ``HELPLINE#TICKETS``."""
+        clean_id = _require_identifier(ticket_id, "ticket_id")
+        clean_payload = _normalize_timestamp_fields(_to_json_compatible(ticket_payload))
+        if not isinstance(clean_payload, dict):
+            raise TypeError("ticket_payload must be a mapping.")
+        now_epoch = int(datetime.now(timezone.utc).timestamp())
+        item: dict[str, Any] = {
+            "PK": "HELPLINE#TICKETS",
+            "SK": f"TICKET#{clean_id}",
+            "entity_type": "HELPLINE_TICKET",
+            "ticket_id": clean_id,
+            "created_at": str(clean_payload.get("created_at") or normalize_utc_iso()),
+            "ttl": now_epoch + max(300, int(ttl_seconds)),
+            "payload": clean_payload,
+        }
+        self._table.put_item(Item=_to_dynamo_value(item))
+        return _from_dynamo_value(clean_payload)
+
+    def get_helpline_ticket(self, ticket_id: str) -> dict[str, Any] | None:
+        """Load one helpline ticket by ID if present and non-expired."""
+        clean_id = _require_identifier(ticket_id, "ticket_id")
+        raw = self._table.get_item(
+            Key={"PK": "HELPLINE#TICKETS", "SK": f"TICKET#{clean_id}"},
+            ConsistentRead=True,
+        ).get("Item")
+        if not raw:
+            return None
+        now_epoch = int(datetime.now(timezone.utc).timestamp())
+        if self._is_expired(raw, now_epoch):
+            return None
+        parsed = _from_dynamo_value(raw)
+        payload = parsed.get("payload")
+        return payload if isinstance(payload, dict) else None
+
+    def list_helpline_tickets(
+        self,
+        *,
+        status: str | None = None,
+        category: str | None = None,
+        limit: int = 20,
+        cursor: str | None = None,
+    ) -> tuple[list[dict[str, Any]], str | None, int]:
+        """List non-expired helpline tickets using bounded DynamoDB keyset pagination."""
+        now_epoch = int(datetime.now(timezone.utc).timestamp())
+        page_size = max(1, min(100, limit))
+        batch_limit = max(page_size * 2, 25)
+        max_scanned_items = 250
+
+        matched: list[tuple[str, dict[str, Any]]] = []
+        query_kwargs: dict[str, Any] = {
+            "KeyConditionExpression": Key("PK").eq("HELPLINE#TICKETS") & Key("SK").begins_with("TICKET#"),
+            "ConsistentRead": True,
+            "ScanIndexForward": False,
+            "Limit": batch_limit,
+        }
+        if cursor and cursor.startswith("after:"):
+            after_id = cursor[6:].strip()
+            if after_id:
+                query_kwargs["ExclusiveStartKey"] = {
+                    "PK": "HELPLINE#TICKETS",
+                    "SK": f"TICKET#{after_id}",
+                }
+
+        scanned = 0
+        last_key: dict[str, Any] | None = None
+        while scanned < max_scanned_items and len(matched) <= page_size:
+            response = self._table.query(**query_kwargs)
+            items = response.get("Items") or []
+            for item in items:
+                scanned += 1
+                if self._is_expired(item, now_epoch):
+                    continue
+                parsed = _from_dynamo_value(item)
+                payload = parsed.get("payload")
+                if not isinstance(payload, dict):
+                    continue
+                if status and str(payload.get("status") or "").upper() != status.upper():
+                    continue
+                if category and str(payload.get("category") or "").upper() != category.upper():
+                    continue
+                matched.append((str(item.get("SK", "")), payload))
+                if len(matched) > page_size:
+                    break
+            last_key = response.get("LastEvaluatedKey")
+            if len(matched) > page_size or not last_key:
+                break
+            query_kwargs["ExclusiveStartKey"] = last_key
+
+        page = [payload for _, payload in matched[:page_size]]
+        next_cursor: str | None = None
+        if len(matched) > page_size and page:
+            last_id = str(page[-1].get("ticket_id") or "")
+            if last_id:
+                next_cursor = f"after:{last_id}"
+        elif last_key and isinstance(last_key.get("SK"), str):
+            raw_sk = last_key["SK"]
+            if raw_sk.startswith("TICKET#"):
+                next_cursor = f"after:{raw_sk[7:]}"
+
+        return page, next_cursor, len(page) if next_cursor else len(matched)
+
+    def update_helpline_ticket_status(
+        self,
+        ticket_id: str,
+        *,
+        status: str,
+        operator_note: str = "",
+    ) -> dict[str, Any] | None:
+        """Atomically update ticket status/operator note while preserving original TTL and token hash."""
+        clean_id = _require_identifier(ticket_id, "ticket_id")
+        now_iso = normalize_utc_iso()
+        try:
+            resp = self._table.update_item(
+                Key={"PK": "HELPLINE#TICKETS", "SK": f"TICKET#{clean_id}"},
+                ConditionExpression="attribute_exists(PK)",
+                UpdateExpression=(
+                    "SET #payload.#status = :status, "
+                    "#payload.#op_note = :note, "
+                    "#payload.#updated_at = :updated_at"
+                ),
+                ExpressionAttributeNames={
+                    "#payload": "payload",
+                    "#status": "status",
+                    "#op_note": "operator_note",
+                    "#updated_at": "updated_at",
+                },
+                ExpressionAttributeValues=_to_dynamo_value(
+                    {
+                        ":status": status,
+                        ":note": operator_note.strip() or None,
+                        ":updated_at": now_iso,
+                    }
+                ),
+                ReturnValues="ALL_NEW",
+            )
+        except ClientError as exc:
+            if exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+                return None
+            raise
+
+        attrs = _from_dynamo_value(resp.get("Attributes") or {})
+        now_epoch = int(datetime.now(timezone.utc).timestamp())
+        if self._is_expired(attrs, now_epoch):
+            return None
+        payload = attrs.get("payload")
+        return payload if isinstance(payload, dict) else None

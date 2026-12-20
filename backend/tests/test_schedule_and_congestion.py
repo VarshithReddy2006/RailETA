@@ -350,3 +350,301 @@ def test_alternatives_fallback_uses_national_schedule_for_non_fixture_station() 
     )
     assert len(alts) >= 1
     assert all("5,197" in a.source_name for a in alts)
+
+
+def test_checkin_reanchors_at_intermediate_station_in_auto_and_live_modes() -> None:
+    from app.api.routes import get_journey_repository
+    from app.main import app
+    from app.schemas import FreshnessStatus, SourceType
+    from tests.test_b6_dynamodb_repo import FakeDynamoTable
+
+    repo = JourneyRepository(table=FakeDynamoTable("raileta-sync-checkin"))
+    app.dependency_overrides[get_journey_repository] = lambda: repo
+    try:
+        client = TestClient(app)
+
+        # Pick a national train outside sample_updates.json with >= 4 stops
+        idx = get_schedule_index()
+        sample = next(
+            t
+            for t in idx.trains
+            if t.train_id not in {"12728", "12302", "12734", "12759", "12740"}
+            and len(t.stops) >= 4
+        )
+        mid_stop = sample.stops[1]
+
+        chk = client.post(
+            f"/v1/trains/{sample.train_id}/checkins",
+            json={"station_code": mid_stop.station_code, "reported_delay_minutes": 22},
+        )
+        assert chk.status_code == 200
+
+        # 1. Auto corridor mode re-anchors at checked-in intermediate station with PASSENGER_REPORTED_ANCHOR
+        auto_resp = client.post(
+            "/v1/journeys/plan",
+            json={
+                "train_id": sample.train_id,
+                "origin_station": sample.origin_station,
+                "destination_station": sample.destination_station,
+                "journey_date": "2026-12-21",
+                "apply_corridor_weather": True,
+            },
+        )
+        assert auto_resp.status_code == 200
+        auto_plan = JourneyPlanResponse.model_validate(auto_resp.json())
+        assert mid_stop.station_code in auto_plan.drivers[0].description
+        assert "PASSENGER_REPORTED_ANCHOR" in auto_plan.warnings
+        mid_section = next(s for s in auto_plan.sections if s.station_code == mid_stop.station_code)
+        assert mid_section.predicted_p10 == mid_section.predicted_p50 == mid_section.predicted_p90
+
+        # 2. Explicit LIVE mode uses CROWDSOURCED provenance (never LIVE) + PASSENGER_REPORTED_ANCHOR warning
+        live_resp = client.post(
+            "/v1/journeys/plan",
+            json={
+                "train_id": sample.train_id,
+                "origin_station": sample.origin_station,
+                "destination_station": sample.destination_station,
+                "journey_date": "2026-12-21",
+                "scenario": {"mode": "LIVE"},
+            },
+        )
+        assert live_resp.status_code == 200
+        live_plan = JourneyPlanResponse.model_validate(live_resp.json())
+        assert live_plan.source.type == SourceType.CROWDSOURCED
+        assert live_plan.source.freshness == FreshnessStatus.FRESH
+        assert "PASSENGER_REPORTED_ANCHOR" in live_plan.warnings
+        assert mid_stop.station_code in live_plan.drivers[0].description
+        live_mid = next(s for s in live_plan.sections if s.station_code == mid_stop.station_code)
+        assert live_mid.delay_minutes_p50 == 22
+        assert live_mid.predicted_p10 == live_mid.predicted_p50 == live_mid.predicted_p90
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_checkin_clamps_delay_and_ignores_stale_over_90_minutes() -> None:
+    from datetime import timedelta
+    from app.api.routes import _checkin_to_live_update, get_journey_repository
+    from app.main import app
+    from tests.test_b6_dynamodb_repo import FakeDynamoTable
+
+    repo = JourneyRepository(table=FakeDynamoTable("raileta-checkin-bounds"))
+    now_utc = datetime.now(timezone.utc)
+
+    # Delay > 720 clamps to 720, negative clamps to 0
+    over = _checkin_to_live_update(
+        "12728",
+        {"station_code": "HYB", "observed_at": (now_utc - timedelta(minutes=10)).isoformat(), "delay_minutes": 9999},
+        retrieved_at=now_utc,
+    )
+    assert over is not None and over.delay_minutes == 720
+
+    under = _checkin_to_live_update(
+        "12728",
+        {"station_code": "HYB", "observed_at": (now_utc - timedelta(minutes=10)).isoformat(), "delay_minutes": -50},
+        retrieved_at=now_utc,
+    )
+    assert under is not None and under.delay_minutes == 0
+
+    # Check-in older than 90 minutes is ignored
+    stale = _checkin_to_live_update(
+        "12728",
+        {"station_code": "HYB", "observed_at": (now_utc - timedelta(minutes=95)).isoformat(), "delay_minutes": 45},
+        retrieved_at=now_utc,
+    )
+    assert stale is None
+
+    # Save stale > 90 min check-in in repo -> plan_journey ignores it (stays DEFAULT +0 min)
+    app.dependency_overrides[get_journey_repository] = lambda: repo
+    try:
+        repo.save_train_checkin(
+            "12728",
+            now_utc - timedelta(minutes=95),
+            {"train_id": "12728", "station_code": "BZA", "delay_minutes": 60, "observed_at": (now_utc - timedelta(minutes=95)).isoformat()},
+        )
+        client = TestClient(app)
+        res = client.post(
+            "/v1/journeys/plan",
+            json={
+                "train_id": "12728",
+                "origin_station": "HYB",
+                "destination_station": "VSKP",
+                "journey_date": "2026-12-21",
+                "apply_corridor_weather": True,
+            },
+        )
+        assert res.status_code == 200
+        plan = JourneyPlanResponse.model_validate(res.json())
+        assert "PASSENGER_REPORTED_ANCHOR" not in plan.warnings
+        assert plan.drivers[0].impact_label == "+0 min"
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_live_schedule_clock_anchor_resolves_mid_journey_and_skips_future() -> None:
+    from datetime import timedelta
+    from app.services.schedule_engine import resolve_live_schedule_anchor
+
+    route = get_route_for_journey("12728", "HYB", "VSKP", date(2026, 12, 21))
+    stops = route["stops"]
+    mid_stop = stops[2]
+    mid_time = mid_stop["scheduled_arrival"]
+
+    # Active at mid_stop + 5 minutes with zero delay -> anchors at mid_stop
+    anchored = resolve_live_schedule_anchor(
+        stops,
+        delay_minutes=0,
+        now_utc=mid_time + timedelta(minutes=5),
+    )
+    assert anchored == mid_stop["station_code"]
+
+    # Future run (before origin departure) -> returns None
+    future = resolve_live_schedule_anchor(
+        stops,
+        delay_minutes=0,
+        now_utc=stops[0]["scheduled_arrival"] - timedelta(hours=2),
+    )
+    assert future is None
+
+
+def test_national_schedule_ml_consistency_audit() -> None:
+    from app.ml.train import audit_national_schedule_fixtures
+
+    audit = audit_national_schedule_fixtures()
+    assert audit["train_count"] >= 5000
+    assert audit["station_count"] >= 7000
+    assert audit["total_sections"] >= 90000
+    assert audit["zero_or_negative_sections"] == 0
+    assert audit["non_ascending_stop_times"] == 0
+    assert audit["invalid_days_mask_trains"] == 0
+    assert audit["fog_corridor_stops"] > 0
+
+
+def test_checkin_single_report_cap_corroborated_median_and_rate_limit() -> None:
+    from datetime import timedelta
+    from app.api.routes import _resolve_crowdsourced_checkin, get_journey_repository
+    from app.main import app
+    from tests.test_b6_dynamodb_repo import FakeDynamoTable
+
+    repo = JourneyRepository(table=FakeDynamoTable("raileta-checkin-corroboration"))
+    now_utc = datetime.now(timezone.utc)
+
+    # 1. Single uncorroborated report of +600m is capped at +120m with warning
+    repo.save_train_checkin(
+        "12728",
+        now_utc - timedelta(minutes=2),
+        {"train_id": "12728", "station_code": "BZA", "delay_minutes": 600, "observed_at": (now_utc - timedelta(minutes=2)).isoformat(), "reporter_id": "reporter-a"},
+    )
+    single_upd, single_warns = _resolve_crowdsourced_checkin(repo, "12728", retrieved_at=now_utc)
+    assert single_upd is not None
+    assert single_upd.delay_minutes == 120
+    assert "PASSENGER_REPORTED_ANCHOR" in single_warns
+    assert "SINGLE_PASSENGER_UNCORROBORATED" in single_warns
+
+    # 2. Adding corroborating reports uses median so one outlier cannot spike delay
+    repo.save_train_checkin(
+        "12728",
+        now_utc - timedelta(minutes=1),
+        {"train_id": "12728", "station_code": "BZA", "delay_minutes": 24, "observed_at": (now_utc - timedelta(minutes=1)).isoformat(), "reporter_id": "reporter-b"},
+    )
+    repo.save_train_checkin(
+        "12728",
+        now_utc,
+        {"train_id": "12728", "station_code": "BZA", "delay_minutes": 28, "observed_at": now_utc.isoformat(), "reporter_id": "reporter-c"},
+    )
+    multi_upd, multi_warns = _resolve_crowdsourced_checkin(repo, "12728", retrieved_at=now_utc)
+    assert multi_upd is not None
+    assert multi_upd.delay_minutes == 28
+    assert "SINGLE_PASSENGER_UNCORROBORATED" not in multi_warns
+
+    # 3. Rate limit blocks >10 check-ins per IP within 10 minutes even with spoofed X-Forwarded-For
+    app.dependency_overrides[get_journey_repository] = lambda: repo
+    try:
+        client = TestClient(app)
+        for i in range(10):
+            r = client.post(
+                "/v1/trains/12728/checkins",
+                json={"station_code": "HYB", "reported_delay_minutes": 15},
+                headers={"X-Forwarded-For": f"198.51.100.{i + 1}"},
+            )
+            assert r.status_code == 200
+        blocked = client.post(
+            "/v1/trains/12728/checkins",
+            json={"station_code": "HYB", "reported_delay_minutes": 15},
+            headers={"X-Forwarded-For": "203.0.113.99"},
+        )
+        assert blocked.status_code == 429
+        assert blocked.json()["error"]["code"] == "CHECKIN_RATE_LIMITED"
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_checkin_repeat_reports_from_one_reporter_do_not_corroborate() -> None:
+    from datetime import timedelta
+    from app.api.routes import _resolve_crowdsourced_checkin
+    from tests.test_b6_dynamodb_repo import FakeDynamoTable
+
+    repo = JourneyRepository(table=FakeDynamoTable("raileta-checkin-same-reporter"))
+    now_utc = datetime.now(timezone.utc)
+    for minutes_ago in (3, 2, 1):
+        ts = now_utc - timedelta(minutes=minutes_ago)
+        repo.save_train_checkin(
+            "12728",
+            ts,
+            {"train_id": "12728", "station_code": "BZA", "delay_minutes": 600, "observed_at": ts.isoformat(), "reporter_id": "same-caller"},
+        )
+
+    upd, warns = _resolve_crowdsourced_checkin(repo, "12728", retrieved_at=now_utc)
+    assert upd is not None
+    assert upd.delay_minutes == 120
+    assert "SINGLE_PASSENGER_UNCORROBORATED" in warns
+
+    # Legacy check-ins without reporter_id are also treated as a single unknown reporter.
+    legacy_repo = JourneyRepository(table=FakeDynamoTable("raileta-checkin-legacy"))
+    for minutes_ago in (2, 1):
+        ts = now_utc - timedelta(minutes=minutes_ago)
+        legacy_repo.save_train_checkin(
+            "12728",
+            ts,
+            {"train_id": "12728", "station_code": "BZA", "delay_minutes": 500, "observed_at": ts.isoformat()},
+        )
+    legacy_upd, legacy_warns = _resolve_crowdsourced_checkin(legacy_repo, "12728", retrieved_at=now_utc)
+    assert legacy_upd is not None
+    assert legacy_upd.delay_minutes == 120
+    assert "SINGLE_PASSENGER_UNCORROBORATED" in legacy_warns
+
+
+def test_checkin_http_same_ip_is_one_reporter_and_raw_ip_not_stored() -> None:
+    from app.api.routes import (
+        _resolve_crowdsourced_checkin,
+        get_journey_repository,
+        reporter_fingerprint,
+    )
+    from tests.test_b6_dynamodb_repo import FakeDynamoTable
+
+    repo = JourneyRepository(table=FakeDynamoTable("raileta-checkin-http-reporter"))
+    app.dependency_overrides[get_journey_repository] = lambda: repo
+    try:
+        client = TestClient(app)
+        for _ in range(3):
+            r = client.post(
+                "/v1/trains/12728/checkins",
+                json={"station_code": "BZA", "reported_delay_minutes": 600},
+                headers={"X-Forwarded-For": "198.51.100.7"},
+            )
+            assert r.status_code == 200
+    finally:
+        app.dependency_overrides.clear()
+
+    stored = repo.list_recent_train_checkins("12728", limit=10)
+    assert stored, "check-ins should be persisted"
+    fingerprints = {item.get("reporter_id") for item in stored}
+    assert len(fingerprints) == 1
+    fingerprint = fingerprints.pop()
+    assert fingerprint and len(fingerprint) == 16
+    assert "testclient" not in str(stored) and "198.51.100.7" not in str(stored)
+    assert fingerprint == reporter_fingerprint("testclient")
+
+    upd, warns = _resolve_crowdsourced_checkin(repo, "12728", retrieved_at=datetime.now(timezone.utc))
+    assert upd is not None
+    assert upd.delay_minutes == 120
+    assert "SINGLE_PASSENGER_UNCORROBORATED" in warns

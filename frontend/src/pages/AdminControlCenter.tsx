@@ -5,6 +5,7 @@ import {
   AlertTriangle,
   CheckCircle2,
   CloudFog,
+  Headphones,
   KeyRound,
   Loader2,
   Lock,
@@ -21,12 +22,16 @@ import {
 } from '../api/client';
 import { AddTrainModal } from '../components/admin/AddTrainModal';
 import { AdminFleetMap } from '../components/admin/AdminFleetMap';
+import { AdminIssuesCenter } from '../components/admin/AdminIssuesCenter';
 import { ScheduleTimeBar, type TimePreset } from '../components/admin/ScheduleTimeBar';
 import { SelectedTrainInspector } from '../components/admin/SelectedTrainInspector';
 import type {
   AdminFleetResponse,
   FleetTrainCreateRequest,
   FleetTrainStatus,
+  HealthResponse,
+  HelplineTicketAdminResponse,
+  HelplineTicketStatus,
   NationalFleetResponse,
   NationalFleetTrainItem,
   PaceStatus,
@@ -87,6 +92,19 @@ export function AdminControlCenter({
 
   const [isSyncingWeather, setIsSyncingWeather] = useState(false);
   const [broadcastBanner, setBroadcastBanner] = useState<string | null>(null);
+  const [healthStatus, setHealthStatus] = useState<HealthResponse | null>(null);
+  const [healthReachable, setHealthReachable] = useState<boolean>(true);
+
+  // Admin Helpline Issue Queue state (filters, pagination, operator note drafts, errors)
+  const [helplineTickets, setHelplineTickets] = useState<HelplineTicketAdminResponse[]>([]);
+  const [helplineTotal, setHelplineTotal] = useState(0);
+  const [helplineStatusFilter, setHelplineStatusFilter] = useState<'ALL' | HelplineTicketStatus>('ALL');
+  const [helplineCategoryFilter, setHelplineCategoryFilter] = useState<string>('ALL');
+  const [helplineCursor, setHelplineCursor] = useState<string | null>(null);
+  const [helplineCursorStack, setHelplineCursorStack] = useState<(string | null)[]>([]);
+  const [helplineNextCursor, setHelplineNextCursor] = useState<string | null>(null);
+  const [helplineError, setHelplineError] = useState<string | null>(null);
+  const [updatingTicketId, setUpdatingTicketId] = useState<string | null>(null);
 
   const handleAuthFailure = useCallback(
     (err: unknown): boolean => {
@@ -143,6 +161,28 @@ export function AdminControlCenter({
     return () => window.clearInterval(id);
   }, [isAutoAdvancing, needsAdminKey]);
 
+  const loadHelplineQueue = useCallback(async () => {
+    if (!hasAdminAccessConfigured()) return;
+    try {
+      setHelplineError(null);
+      const res = await apiClient.listAdminHelplineRequests({
+        status: helplineStatusFilter === 'ALL' ? undefined : helplineStatusFilter,
+        category: helplineCategoryFilter === 'ALL' ? undefined : helplineCategoryFilter,
+        limit: 8,
+        cursor: helplineCursor,
+      });
+      setHelplineTickets(res.tickets);
+      setHelplineTotal(res.total_matching);
+      setHelplineNextCursor(res.next_cursor ?? null);
+    } catch (err) {
+      if (!handleAuthFailure(err)) {
+        setHelplineError(
+          err instanceof Error ? err.message : 'Unable to load passenger helpline queue.'
+        );
+      }
+    }
+  }, [handleAuthFailure, helplineCategoryFilter, helplineCursor, helplineStatusFilter]);
+
   const loadFleet = useCallback(
     async (silent = false) => {
       if (!hasAdminAccessConfigured()) {
@@ -156,7 +196,7 @@ export function AdminControlCenter({
       setError(null);
       try {
         const simTimeIso = resolveSimTimeIso(timePreset, simOffsetMinutes);
-        const [data, natData] = await Promise.all([
+        const [data, natData, healthRes] = await Promise.all([
           apiClient.getAdminFleet(),
           apiClient.getNationalFleet({
             simTimeIso,
@@ -164,11 +204,22 @@ export function AdminControlCenter({
             search: debouncedSearch || undefined,
             limit: 80,
           }),
+          apiClient
+            .health()
+            .then((res) => {
+              setHealthReachable(true);
+              return res;
+            })
+            .catch(() => {
+              setHealthReachable(false);
+              return null;
+            }),
         ]);
         setNeedsAdminKey(false);
         setAuthError(null);
         setFleet(data);
         setNationalFleet(natData);
+        if (healthRes) setHealthStatus(healthRes);
         onThreatCountChange(natData.summary.threatened_connections_count);
       } catch (err) {
         if (!handleAuthFailure(err)) {
@@ -189,6 +240,10 @@ export function AdminControlCenter({
       timePreset,
     ]
   );
+
+  useEffect(() => {
+    void loadHelplineQueue();
+  }, [loadHelplineQueue]);
 
   // Fetch full stop-by-stop schedule when inspecting any train
   useEffect(() => {
@@ -221,11 +276,13 @@ export function AdminControlCenter({
     const intervalId = window.setInterval(() => {
       if (!document.hidden) {
         void loadFleet(true);
+        void loadHelplineQueue();
       }
     }, 20_000);
     const onVisibilityChange = () => {
       if (!document.hidden) {
         void loadFleet(true);
+        void loadHelplineQueue();
       }
     };
     document.addEventListener('visibilitychange', onVisibilityChange);
@@ -233,7 +290,7 @@ export function AdminControlCenter({
       window.clearInterval(intervalId);
       document.removeEventListener('visibilitychange', onVisibilityChange);
     };
-  }, [loadFleet, needsAdminKey]);
+  }, [loadFleet, loadHelplineQueue, needsAdminKey]);
 
   const handleSubmitAdminKey = async (e: FormEvent) => {
     e.preventDefault();
@@ -408,6 +465,91 @@ export function AdminControlCenter({
   const northFogCount = fogZones.filter((z) => z.lat >= 22.0).length;
   const southOtherFogCount = fogZones.length - northFogCount;
 
+  const checkinTrains = useMemo(
+    () => (nationalFleet?.trains ?? []).filter((t) => t.has_live_checkin),
+    [nationalFleet]
+  );
+
+  const openHelplineCount = useMemo(
+    () => helplineTickets.filter((t) => t.status === 'OPEN').length,
+    [helplineTickets]
+  );
+
+  const pipelineStatus = useMemo(() => {
+    if (error || helplineError || !healthReachable) {
+      return {
+        label: 'Degraded',
+        textClass: 'text-amber-700',
+        dotClass: 'bg-amber-500',
+        boxClass: 'border-amber-200 bg-amber-50/70 text-amber-950',
+        subtextClass: 'text-amber-800',
+        detail: error || helplineError || 'Health endpoint unreachable',
+      };
+    }
+    if (apiClient.isMockMode || healthStatus?.environment === 'local-mock') {
+      return {
+        label: 'Mock Demo',
+        textClass: 'text-sky-700',
+        dotClass: 'bg-sky-600',
+        boxClass: 'border-sky-200 bg-sky-50/70 text-sky-950',
+        subtextClass: 'text-sky-800',
+        detail: 'Simulated in-browser API · Mock session',
+      };
+    }
+    if (healthStatus?.status === 'ok') {
+      return {
+        label: `API OK (${healthStatus.environment})`,
+        textClass: 'text-emerald-700',
+        dotClass: 'bg-emerald-600',
+        boxClass: 'border-emerald-200 bg-emerald-50/60 text-emerald-950',
+        subtextClass: 'text-emerald-800',
+        detail: `FastAPI ${healthStatus.version} · ${healthStatus.environment} backend`,
+      };
+    }
+    return {
+      label: 'Checking...',
+      textClass: 'text-slate-600',
+      dotClass: 'bg-slate-400',
+      boxClass: 'border-slate-200 bg-slate-50 text-slate-900',
+      subtextClass: 'text-slate-600',
+      detail: 'Probing backend /health',
+    };
+  }, [error, healthReachable, healthStatus, helplineError]);
+
+  const scrollToIssuesSlot = () => {
+    document
+      .getElementById('admin-issues-slot')
+      ?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  };
+
+  const inspectTrainFromIssue = (trainId: string) => {
+    setSelectedTrainId(trainId.toUpperCase());
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  };
+
+  const handleUpdateHelplineTicket = (
+    ticketId: string,
+    nextStatus: HelplineTicketStatus,
+    operatorNote: string
+  ) => {
+    setHelplineError(null);
+    setUpdatingTicketId(ticketId);
+    void apiClient
+      .updateAdminHelplineRequest(ticketId, {
+        status: nextStatus,
+        operator_note: operatorNote,
+      })
+      .then(() => loadHelplineQueue())
+      .catch((err) => {
+        if (!handleAuthFailure(err)) {
+          setHelplineError(
+            err instanceof Error ? err.message : `Failed to update ticket ${ticketId}.`
+          );
+        }
+      })
+      .finally(() => setUpdatingTicketId(null));
+  };
+
   const handleSyncLiveWeather = async () => {
     setIsSyncingWeather(true);
     setError(null);
@@ -539,7 +681,8 @@ export function AdminControlCenter({
       {getStoredAdminKey() && (
         <div className="flex items-center justify-between rounded-xl border border-slate-200 bg-white px-4 py-2 text-xs text-slate-600">
           <span>
-            Simulated Fleet Mode · Auto-refresh active every 20s (paused when tab is hidden)
+            Admin Session Active (<code className="font-mono text-slate-700">X-Admin-Key</code>) ·
+            Auto-refresh every 20s (paused when tab is hidden)
           </span>
           <button
             type="button"
@@ -669,15 +812,17 @@ export function AdminControlCenter({
 
           <div className="bg-white rounded-2xl border border-slate-200 p-4 shadow-xs flex items-start justify-between">
             <div>
-              <div className="text-xs font-medium text-slate-500">AWS SNS Alert Pipeline</div>
-              <div className="text-lg sm:text-xl font-extrabold text-emerald-700 mt-1">
-                Live &amp; Healthy
+              <div className="text-xs font-medium text-slate-500">Backend &amp; Issues Slot</div>
+              <div className={`text-lg sm:text-xl font-extrabold mt-1 ${pipelineStatus.textClass}`}>
+                {pipelineStatus.label}
               </div>
-              <div className="text-[11px] text-slate-500 mt-0.5 tabular-nums">
-                {nationalFleet?.summary.threatened_connections_count ??
-                  fleet.summary.threatened_connections_count}{' '}
-                at-risk connections monitored
-              </div>
+              <button
+                type="button"
+                onClick={scrollToIssuesSlot}
+                className="text-[11px] font-semibold text-blue-700 hover:text-blue-900 underline mt-0.5 tabular-nums cursor-pointer text-left"
+              >
+                {openHelplineCount} open helpline · {checkinTrains.length} check-ins →
+              </button>
             </div>
             <ShieldCheck className="h-4 w-4 text-emerald-600 mt-0.5" />
           </div>
@@ -821,19 +966,75 @@ export function AdminControlCenter({
                   </div>
                 )}
 
-                <div className="rounded-xl border border-emerald-200 bg-emerald-50/60 p-3 flex items-start gap-2.5">
-                  <span className="h-2 w-2 rounded-full bg-emerald-600 mt-1.5 shrink-0" />
-                  <div className="text-[11px] text-emerald-950">
-                    <div className="font-bold">AWS Pipeline Connected</div>
-                    <div className="text-emerald-800">
-                      API Gateway · Lambda · DynamoDB · SNS Email Watchdog
-                    </div>
+                <div className={`rounded-xl border p-3 flex items-start gap-2.5 ${pipelineStatus.boxClass}`}>
+                  <span className={`h-2 w-2 rounded-full mt-1.5 shrink-0 ${pipelineStatus.dotClass}`} />
+                  <div className="text-[11px]">
+                    <div className="font-bold">{pipelineStatus.label}</div>
+                    <div className={pipelineStatus.subtextClass}>{pipelineStatus.detail}</div>
                   </div>
                 </div>
+
+                <button
+                  type="button"
+                  onClick={scrollToIssuesSlot}
+                  className="w-full py-2 px-3 rounded-xl border border-slate-200 bg-slate-50 hover:bg-slate-100 text-xs font-semibold text-slate-800 flex items-center justify-between cursor-pointer"
+                >
+                  <span className="inline-flex items-center gap-1.5">
+                    <Headphones className="h-3.5 w-3.5 text-emerald-700" />
+                    Open Issues &amp; Support Slot
+                  </span>
+                  <span className="px-2 py-0.5 rounded-full bg-slate-900 text-white text-[10px] font-bold">
+                    {openHelplineCount} open
+                  </span>
+                </button>
               </aside>
             )}
           </div>
         </div>
+      )}
+
+      {/* Dedicated Full-Width Admin Issues & Passenger Support Slot */}
+      {fleet && (
+        <AdminIssuesCenter
+          tickets={helplineTickets}
+          totalMatching={helplineTotal}
+          statusFilter={helplineStatusFilter}
+          categoryFilter={helplineCategoryFilter}
+          onStatusFilterChange={(next) => {
+            setHelplineStatusFilter(next);
+            setHelplineCursor(null);
+            setHelplineCursorStack([]);
+          }}
+          onCategoryFilterChange={(next) => {
+            setHelplineCategoryFilter(next);
+            setHelplineCursor(null);
+            setHelplineCursorStack([]);
+          }}
+          hasPrevPage={helplineCursorStack.length > 0}
+          hasNextPage={Boolean(helplineNextCursor)}
+          pageNumber={helplineCursorStack.length + 1}
+          onPrevPage={() => {
+            const prevStack = [...helplineCursorStack];
+            const prevCursor = prevStack.pop() ?? null;
+            setHelplineCursorStack(prevStack);
+            setHelplineCursor(prevCursor);
+          }}
+          onNextPage={() => {
+            if (!helplineNextCursor) return;
+            setHelplineCursorStack((s) => [...s, helplineCursor]);
+            setHelplineCursor(helplineNextCursor);
+          }}
+          onRefreshQueue={() => void loadHelplineQueue()}
+          queueError={helplineError}
+          updatingTicketId={updatingTicketId}
+          onUpdateTicket={handleUpdateHelplineTicket}
+          checkinTrains={checkinTrains}
+          fogZones={fogZones}
+          hotspots={nationalFleet?.congestion_hotspots ?? []}
+          isSyncingWeather={isSyncingWeather}
+          onSyncWeather={() => void handleSyncLiveWeather()}
+          onInspectTrain={inspectTrainFromIssue}
+        />
       )}
 
       {/* Bottom Full-Width Live Schedule & Telemetry Table */}

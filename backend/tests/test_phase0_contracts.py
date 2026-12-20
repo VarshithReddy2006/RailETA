@@ -135,7 +135,7 @@ def test_journey_plan_request_rejects_same_origin_and_destination_and_extra_fiel
 
 
 def test_frozen_enums_match_frontend_contract() -> None:
-    assert {e.value for e in SourceType} == {"LIVE", "HISTORICAL", "SIMULATED"}
+    assert {e.value for e in SourceType} == {"LIVE", "CROWDSOURCED", "HISTORICAL", "SIMULATED"}
     assert {e.value for e in FreshnessStatus} == {
         "FRESH",
         "STALE",

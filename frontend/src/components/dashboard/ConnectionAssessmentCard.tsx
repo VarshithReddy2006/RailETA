@@ -1,9 +1,10 @@
-import { AlertOctagon, AlertTriangle, CheckCircle2, Clock } from 'lucide-react';
+import { AlertOctagon, AlertTriangle, CheckCircle2, Clock, Headphones } from 'lucide-react';
 import type { ConnectionAssessment, RiskBand } from '../../types/api';
 import { formatLocalTime } from '../../utils/timeFormat';
 
 interface ConnectionAssessmentCardProps {
   connection: ConnectionAssessment | null;
+  onOpenHelpline?: () => void;
 }
 
 const PASSENGER_VERDICTS: Record<
@@ -51,7 +52,10 @@ const PASSENGER_VERDICTS: Record<
   },
 };
 
-export function ConnectionAssessmentCard({ connection }: ConnectionAssessmentCardProps) {
+export function ConnectionAssessmentCard({
+  connection,
+  onOpenHelpline,
+}: ConnectionAssessmentCardProps) {
   if (!connection) {
     return (
       <section className="bg-white rounded-2xl border border-slate-200 p-5 shadow-xs">
@@ -99,6 +103,19 @@ export function ConnectionAssessmentCard({ connection }: ConnectionAssessmentCar
               ? 'Consider taking a later train below rather than rushing the connection.'
               : 'Look for a later departure below.'}
       </p>
+
+      {connection.risk_band !== 'SAFE' && onOpenHelpline && (
+        <div className="pt-1 flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={onOpenHelpline}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white border border-slate-300 hover:bg-slate-50 text-xs font-bold text-slate-900 cursor-pointer"
+          >
+            <Headphones className="h-3.5 w-3.5 text-emerald-700" />
+            Call 14646 / TDR Refund &amp; 139 Help
+          </button>
+        </div>
+      )}
     </section>
   );
 }

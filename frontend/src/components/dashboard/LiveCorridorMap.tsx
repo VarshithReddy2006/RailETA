@@ -223,16 +223,22 @@ export function LiveCorridorMap({ data }: LiveCorridorMapProps) {
           )}
           <span
             className={`text-[11px] font-bold px-2.5 py-1 rounded-full border ${
-              data.source.type === 'LIVE' || data.scenario_source === 'GEO_WEATHER'
-                ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
-                : 'bg-sky-50 text-sky-900 border-sky-200'
+              data.source.type === 'CROWDSOURCED' ||
+              Boolean(data.warnings?.includes('PASSENGER_REPORTED_ANCHOR'))
+                ? 'bg-indigo-50 text-indigo-800 border-indigo-200'
+                : data.source.type === 'LIVE' || data.scenario_source === 'GEO_WEATHER'
+                  ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                  : 'bg-sky-50 text-sky-900 border-sky-200'
             }`}
           >
-            {data.source.type === 'LIVE'
-              ? 'LIVE CORRIDOR'
-              : data.scenario_source === 'GEO_WEATHER'
-                ? 'OPEN-METEO FORECAST'
-                : 'WEATHER-AWARE ROUTE'}
+            {data.source.type === 'CROWDSOURCED' ||
+            Boolean(data.warnings?.includes('PASSENGER_REPORTED_ANCHOR'))
+              ? 'CROWDSOURCED (UNVERIFIED)'
+              : data.source.type === 'LIVE'
+                ? 'LIVE CORRIDOR'
+                : data.scenario_source === 'GEO_WEATHER'
+                  ? 'OPEN-METEO FORECAST'
+                  : 'WEATHER-AWARE ROUTE'}
           </span>
         </div>
       </div>
