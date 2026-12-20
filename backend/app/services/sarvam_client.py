@@ -8,6 +8,8 @@ import base64
 import json
 import logging
 import os
+from pathlib import Path
+import sys
 import threading
 from dataclasses import dataclass
 
@@ -141,9 +143,32 @@ _CLIENT_CACHE: dict[str, SarvamClient] = {}
 _CLIENT_LOCK = threading.Lock()
 
 
+def _read_local_dotenv_sarvam_key() -> str:
+    """Read SARVAM_API_KEY from repo-root .env during local uvicorn runs (never in Lambda/pytest)."""
+    if "pytest" in sys.modules or os.environ.get("AWS_LAMBDA_FUNCTION_NAME", "").strip():
+        return ""
+    candidates = (
+        Path(__file__).resolve().parents[3] / ".env",
+        Path.cwd() / ".env",
+    )
+    for env_path in candidates:
+        try:
+            if not env_path.is_file():
+                continue
+            for line in env_path.read_text(encoding="utf-8").splitlines():
+                stripped = line.strip()
+                if stripped.startswith("SARVAM_API_KEY="):
+                    val = stripped.split("=", 1)[1].strip().strip('"').strip("'")
+                    if val:
+                        return val
+        except OSError:
+            continue
+    return ""
+
+
 def get_sarvam_client() -> SarvamClient | None:
     """FastAPI dependency. Returns None when no key is configured."""
-    key = os.environ.get("SARVAM_API_KEY", "").strip()
+    key = os.environ.get("SARVAM_API_KEY", "").strip() or _read_local_dotenv_sarvam_key()
     if not key:
         return None
     with _CLIENT_LOCK:
