@@ -1,12 +1,13 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 import { AlertCircle, ArrowLeft, Loader2, Mic, Send, Square, Volume2 } from 'lucide-react';
-import { apiClient } from '../api/client';
+import { ApiClientError, apiClient } from '../api/client';
 import { isRecordingSupported, useVoiceRecorder } from '../hooks/useVoiceRecorder';
 import type { VoiceIntent, VoiceQueryResponse } from '../types/api';
 
 interface VoicePageProps {
   journeyId: string | null;
   onBackToTrip?: () => void;
+  onClearStaleJourney?: () => void;
 }
 
 const LANGUAGES: { code: string; label: string }[] = [
@@ -47,6 +48,7 @@ const WARNING_TEXT: Record<string, string> = {
   TTS_UNAVAILABLE: 'The voice reply could not be generated. Showing text only.',
   MOCK_MODE: 'Demo mode: this is a sample answer, not your recording.',
   TEXT_FALLBACK_NO_SPEECH_KEY: 'Text assistant mode (speech service not configured for audio playback).',
+  STALE_JOURNEY_CLEARED: 'Previous trip session expired, so I answered without trip context.',
 };
 
 type Phase = 'idle' | 'listening' | 'thinking' | 'speaking';
@@ -70,7 +72,7 @@ function playAudio(response: VoiceQueryResponse, ref: { current: HTMLAudioElemen
   });
 }
 
-export function VoicePage({ journeyId, onBackToTrip }: VoicePageProps) {
+export function VoicePage({ journeyId, onBackToTrip, onClearStaleJourney }: VoicePageProps) {
   const [language, setLanguage] = useState('unknown');
   const [phase, setPhase] = useState<Phase>('idle');
   const [turns, setTurns] = useState<Turn[]>([]);
@@ -85,16 +87,42 @@ export function VoicePage({ journeyId, onBackToTrip }: VoicePageProps) {
   journeyRef.current = journeyId;
   const awaitingRef = useRef<'missed_station' | null>(awaiting);
   awaitingRef.current = awaiting;
+  const onClearStaleRef = useRef(onClearStaleJourney);
+  onClearStaleRef.current = onClearStaleJourney;
+
+  const runVoiceCall = useCallback(
+    async (
+      exec: (jId: string | null) => Promise<VoiceQueryResponse>
+    ): Promise<VoiceQueryResponse> => {
+      try {
+        return await exec(journeyRef.current);
+      } catch (err) {
+        if (err instanceof ApiClientError && err.status === 404 && journeyRef.current) {
+          journeyRef.current = null;
+          onClearStaleRef.current?.();
+          const retryResp = await exec(null);
+          return {
+            ...retryResp,
+            warnings: [...retryResp.warnings, 'STALE_JOURNEY_CLEARED'],
+          };
+        }
+        throw err;
+      }
+    },
+    []
+  );
 
   const handleRecorded = useCallback(async (blob: Blob) => {
     const id = nextId.current++;
     setPhase('thinking');
     try {
-      const response = await apiClient.voiceQuery(blob, {
-        language: languageRef.current,
-        journeyId: journeyRef.current,
-        pendingIntent: awaitingRef.current === 'missed_station' ? 'catch_up' : null,
-      });
+      const response = await runVoiceCall((jId) =>
+        apiClient.voiceQuery(blob, {
+          language: languageRef.current,
+          journeyId: jId,
+          pendingIntent: awaitingRef.current === 'missed_station' ? 'catch_up' : null,
+        })
+      );
       if (!mountedRef.current) return;
       setAwaiting(response.awaiting ?? null);
       setTurns((t) => [...t, { id, response }]);
@@ -154,11 +182,13 @@ export function VoicePage({ journeyId, onBackToTrip }: VoicePageProps) {
     setPhase('thinking');
     setTextInput('');
     try {
-      const response = await apiClient.voiceTextQuery(clean, {
-        language: languageRef.current,
-        journeyId: journeyRef.current,
-        pendingIntent: awaitingRef.current === 'missed_station' ? 'catch_up' : null,
-      });
+      const response = await runVoiceCall((jId) =>
+        apiClient.voiceTextQuery(clean, {
+          language: languageRef.current,
+          journeyId: jId,
+          pendingIntent: awaitingRef.current === 'missed_station' ? 'catch_up' : null,
+        })
+      );
       if (!mountedRef.current) return;
       setAwaiting(response.awaiting ?? null);
       setTurns((t) => [...t, { id, response }]);

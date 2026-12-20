@@ -57,10 +57,12 @@ def build_facts(
             return {
                 "kind": "train_status",
                 "train": journey.train_id,
+                "origin": journey.origin_station,
                 "last_station": first_sec.station_code,
                 "delay_minutes": first_sec.delay_minutes_p50,
                 "destination": journey.destination_station,
                 "destination_delay_minutes": last_sec.delay_minutes_p50,
+                "is_forecast": journey.source.type == SourceType.SIMULATED,
                 "simulated": journey.source.type == SourceType.SIMULATED,
                 "data_source": journey.source.type.value,
             }
@@ -230,6 +232,20 @@ def template_answer(facts: dict[str, Any], language_code: str | None) -> str:
     sim = (" (सिमुलेटेड डेटा)" if hi else " (simulated data)") if facts.get("simulated") else ""
 
     if kind == "train_status":
+        if facts.get("is_forecast") and facts.get("origin") and facts.get("destination"):
+            if hi:
+                text = (
+                    f"ट्रेन {facts['train']} ({facts['origin']} से {facts['destination']}) "
+                    f"शुरुआत में {_late_hi(facts['delay_minutes'])} और {facts['destination']} पर "
+                    f"{_late_hi(facts['destination_delay_minutes'])} का अनुमान है।"
+                )
+            else:
+                text = (
+                    f"Forecast for train {facts['train']} ({facts['origin']} to {facts['destination']}): "
+                    f"expected {_late_en(facts['delay_minutes'])} at start and "
+                    f"{_late_en(facts['destination_delay_minutes'])} at {facts['destination']}."
+                )
+            return text + sim
         if hi:
             text = f"ट्रेन {facts['train']} {facts['last_station']} पर थी और {_late_hi(facts['delay_minutes'])} चल रही है।"
             if "destination_delay_minutes" in facts:
@@ -413,6 +429,7 @@ def _phrase_system_for_kind(kind: str, language: str) -> str:
         return (
             base
             + " Only state the train number, route/station, and delay minutes present in the JSON. "
+            "If 'destination_delay_minutes' is present, say 'expected delay at destination' (never say 'short'). "
             "Do NOT mention connection buffers or worst-case scenarios."
         )
     if kind == "alternatives":

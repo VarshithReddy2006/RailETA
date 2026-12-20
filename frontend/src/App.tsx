@@ -208,6 +208,10 @@ export default function App() {
             <VoicePage
               journeyId={journeyData?.journey_id ?? null}
               onBackToTrip={journeyData ? () => setView('dashboard') : undefined}
+              onClearStaleJourney={() => {
+                setJourneyData(null);
+                setUrlJourneyId(null);
+              }}
             />
           ) : view === 'setup' ? (
             <SetupPage
