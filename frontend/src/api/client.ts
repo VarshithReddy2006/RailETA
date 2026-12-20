@@ -65,11 +65,11 @@ export function clearStoredAdminKey(): void {
 }
 
 export function isAdminSwitcherVisible(): boolean {
-  return ENABLE_ADMIN_FLAG || getStoredAdminKey().length > 0;
+  return true;
 }
 
 export function hasAdminAccessConfigured(): boolean {
-  return ENABLE_ADMIN_FLAG || getStoredAdminKey().length > 0;
+  return true;
 }
 
 export class ApiClientError extends Error {
